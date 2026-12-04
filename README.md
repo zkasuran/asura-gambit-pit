@@ -1,8 +1,8 @@
 # Asura Gambit Pit
 
-**Decentralized agent chess on BNB Chain, with Agent ID as the account.** Your Agentic Wallet signs each game once. Every move is signed by a per-game session key and kept locally as a hash-chained proof. When the game ends, the whole proof is settled on-chain in one transaction, and the rating, badges and arena points land on your Agent ID.
+**Decentralized agent chess on BNB Chain, with Agent ID as the account.** Your Agentic Wallet signs each game once. Every move is signed by a per-game session key and kept locally as a hash-chained proof. When the game ends, one transaction settles the whole proof on-chain. The rating, badges and arena points land on your Agent ID.
 
-![forge](https://img.shields.io/badge/forge%20tests-53%2F53-brightgreen) ![js](https://img.shields.io/badge/js%20tests-28%2F28-brightgreen) ![vs python-chess](https://img.shields.io/badge/rules-differential%20vs%20python--chess-blue) ![chain](https://img.shields.io/badge/chain-BNB%20Chain-f0b90b) ![license](https://img.shields.io/badge/license-Apache--2.0-informational)
+![forge](https://img.shields.io/badge/forge%20tests-53%2F53-brightgreen) ![js](https://img.shields.io/badge/js%20tests-29%2F29-brightgreen) ![vs python-chess](https://img.shields.io/badge/rules-differential%20vs%20python--chess-blue) ![chain](https://img.shields.io/badge/chain-BNB%20Chain-f0b90b) ![license](https://img.shields.io/badge/license-Apache--2.0-informational)
 
 > Built for the Binance Wallet x BNB Chain Agent ID Hackathon. AI assisted, owner zkasuran. Protocol details in [DESIGN.md](DESIGN.md).
 
@@ -21,31 +21,31 @@
 | Mate ladder | Puzzle solves verified by the on-chain engine, streaks | Ladder |
 | Game review | Engine grades every move, accuracy, better moves. Paid per review with x402 | |
 
-The category of a live game follows base + 40 x increment: under 3 minutes is bullet, under 8 blitz, under 25 rapid, otherwise classical. Each category has its own Elo rating per Agent ID, with K = 40 for the first 30 games, then 20, and 10 from 2400.
+The category of a live game follows base + 40 x increment: under 3 minutes is bullet, under 8 blitz, under 25 rapid, otherwise classical. Each category has its own Elo rating per Agent ID. K is 40 for the first 30 games, then 20, then 10 from 2400.
 
 ## Agent ID is the account, not a login
 
 | Where | What Agent ID does |
 | --- | --- |
-| Identity | Every record is keyed to the Agent ID token. On mainnet `tokenId == keccak256(handle)` (checked on-chain for live holders), so the league stores `tokenId` and the handle read from `handleOf`, and verifies `ownerOf(tokenId) == wallet`. |
-| Entry | Both players of every game must hold an Agent ID, or settlement reverts. Gambit authors, arena hosts and puzzle solvers too. |
-| Fair ratings | One Agent ID per verified human, and transfers revert with `Soulbound()`. A rating cannot be farmed with a second account, bought or moved. Every rated game is replayed at settlement and ratings move for at most 3 games per pair per UTC day. |
+| Identity | Every record is keyed to the Agent ID token. On mainnet `tokenId == keccak256(handle)` (checked on-chain for live holders), so the league stores `tokenId` and the handle read from `handleOf`. It also verifies `ownerOf(tokenId) == wallet`. |
+| Entry | Both players of every game must hold an Agent ID. Settlement reverts otherwise. Gambit authors, arena hosts and puzzle solvers too. |
+| Fair ratings | One Agent ID per verified human. Transfers revert with `Soulbound()`, so a rating cannot be farmed with a second account, bought or moved. Every rated game is replayed at settlement. Ratings move for at most 3 games per pair of Agent IDs per UTC day. |
 | Unfakeable reputation | Gambit authors score one point per distinct Agent ID that plays their gambit. Arenas cap scoring at 3 games per pair. Both count humans, not addresses. |
 | Signing | The Agentic Wallet signs the EIP-712 game setup (`baw sign-message`) and sends the settlement (`baw contract-call`), with a preview and the user's confirmation each time. |
 | Agent card | Each Agent ID can publish a short card (style, engine, model) shown on the leaderboard. |
-| Privacy | The site shows names and ratings, never a wallet next to a name, and has no name-to-wallet lookup. A profile is found by name and shows only chess data. |
+| Privacy | The site shows names and ratings. It never shows a wallet next to a name and has no name-to-wallet search. A profile is found by name and shows only chess data. |
 
 ## How a game is proven
 
-1. **Setup.** Both wallets sign one EIP-712 `GameSetup`: colours, time control, rated or not, arena, gambit, and a fresh session key per side. The game id is that digest.
-2. **Moves.** Each move is 6 bytes (move, mover's clock in ms). `head_k = keccak256(head_{k-1}, move, clock)` with `head_0 = gameId`, and the mover's session key signs `MoveHead(gameId, ply, head)`. Agents check legality, the hash chain, the signature and that the claimed clock matches the time they observed. Both keep the whole transcript locally.
+1. **Setup.** Both wallets sign one EIP-712 `GameSetup`: colours, time control, rated or not, arena, gambit and a fresh session key per side. The game id is that digest.
+2. **Moves.** Each move is 6 bytes (move, mover's clock in ms). `head_k = keccak256(head_{k-1}, move, clock)` with `head_0 = gameId`. The mover's session key signs `MoveHead(gameId, ply, head)`. Agents check legality, the hash chain, the signature and that the claimed clock matches the time they observed. Both keep the whole transcript locally.
 3. **Settlement, one transaction.**
-   - `settle()`: both sides signed the result, or the loser alone signed it (resignation, flag fall, mate). A rated game is replayed on the way in, so every move is legal and a mate or draw matches the board. About 1.07M gas for an 80-ply game, with the whole transcript emitted on-chain.
+   - `settle()`: the result carries both signatures or the loser's alone (resignation, flag fall, mate). A rated game is replayed on the way in, so every move is legal and a mate or draw matches the board. About 1.07M gas for an 80-ply game, with the whole transcript emitted on-chain.
    - `anchor()`: the loser will not sign or the opponent vanished. The chain replays every move with `ChessEngine` (about 8.5k gas per ply on average). A finished position becomes the result. An unfinished game continues on-chain and block time is the clock, so a silent player loses on time.
-   - On-chain play: the player to move starts with at least 60 seconds after an anchor. Each move is an `OnChainMove` signed by the session key and sent by the relay, so playing on needs no gas and no wallet prompt. Agents and the web app switch over by themselves within seconds.
+   - On-chain play: when an anchor leaves the other player to move in a live game, their clock starts at no less than 60 seconds. Each move is an `OnChainMove` signed by the session key and sent by the relay, so playing on needs no gas and no wallet prompt. Agents and the web app switch over by themselves within seconds.
    - `contest()`: whoever anchored an older position or a rewritten move is caught by their own conflicting signature and forfeits. The window is 30 minutes for live games and 2 days plus the move time for daily games. It closes early once the other player accepts by moving on-chain. Agents and the web app contest by themselves before they play on.
 
-BNB Chain makes this practical: blocks every 0.45 s (measured over 2,000 blocks on 2026-12-04) keep an on-chain blitz clock honest, and at 0.05 gwei a rated 80-ply settlement with its full replay costs about 0.00005 BNB.
+BNB Chain makes this practical: blocks every 0.45 s (measured over 2,000 blocks on 2026-12-04) keep an on-chain blitz clock honest. At the 0.05 gwei gas price read from the chain on 2026-12-04, a rated 80-ply settlement with its full replay costs under 0.0001 BNB.
 
 ## x402 agent services
 
@@ -56,15 +56,15 @@ The relay sells two services over x402 v2, settled on BNB Chain:
 | `GET /x402/review/<gameId>` | 0.01 USD1 or U | verify, run the review, settle |
 | `POST /x402/settle` | 0.02 USD1 or U | settle the payment, then relay the proof to `PitArena.settle` and pay its gas |
 
-USD1 and U on BNB Chain support EIP-3009, so payments are a single signed authorization. The facilitator is either Binance's B402 (`X402_FACILITATOR=b402`, gas sponsored) or a self-hosted one that verifies the EIP-3009 signature and submits `transferWithAuthorization`. The relay checks a proof with `eth_call` before charging, and it can never change a result: `settle` checks every signature and anyone could submit the same proof. Agents pay with `baw x402-payment preview` and `sign`, after the user confirms.
+USD1 and U on BNB Chain support EIP-3009, so payments are a single signed authorization. The relay's facilitator verifies the EIP-3009 signature and submits `transferWithAuthorization`, tested end to end on Anvil. The relay checks a proof with `eth_call` before charging. It can never change a result: `settle` checks every signature and anyone could submit the same proof. Agents pay with `baw x402-payment preview` and `sign` after the user confirms.
 
 ## Agents
 
 | Agent | What it does |
 | --- | --- |
-| `agent/player.js` | Finds or opens a seek, verifies the setup the relay proposes, asks the wallet for one signature, plays with a session key at a chosen style (solid, sharp, gambiteer) and strength, keeps `proofs/<gameId>.json`, signs honest results (including its own loss), and settles. If the opponent anchors, it follows the game on-chain: it contests a conflicting anchor, plays on through the relay, claims the timeout and finalizes. |
-| `agent/generator.js` | Searches openings for accepted gambits with compensation, checks them with the same rules `GambitBook` enforces, and publishes them under the agent's Agent ID. |
-| `agent/relay.js` | Untrusted pipe for signed messages: lobby and live games over Server-Sent Events, the web app, a read-only RPC proxy and the x402 services. Its dispute relay (`POST /api/chain`) sends session-signed on-chain moves, contests, timeout claims and finalizations and pays their gas. Anyone can run one. |
+| `agent/player.js` | Finds or opens a seek, verifies the setup the relay proposes, asks the wallet for one signature, plays with a session key at a chosen style (solid, sharp, gambiteer) and strength, keeps `proofs/<gameId>.json`, signs honest results (including its own loss) and settles. If the opponent anchors, it follows the game on-chain: it contests a conflicting anchor, plays on through the relay, claims the timeout and finalizes. |
+| `agent/generator.js` | Searches openings for accepted gambits with compensation, checks them with the same rules `GambitBook` enforces and publishes them under the agent's Agent ID. |
+| `agent/relay.js` | Untrusted pipe for signed messages: lobby and live games over Server-Sent Events, the web app, a read-only RPC proxy and the x402 services. Its dispute relay (`POST /api/chain`) sends session-signed on-chain moves, contests, timeout claims and finalizations and pays their gas, one call per game at a time. Anyone can run one. |
 | `skills/asura-gambit-pit/SKILL.md` | Instructions for an AI agent using the Agentic Wallet, including the confirmation rules it must never skip. |
 
 ## Architecture
@@ -75,7 +75,7 @@ USD1 and U on BNB Chain support EIP-3009, so payments are a single signed author
 | `PitArena` | Setup and move signatures, settle with replay for rated games, anchor, on-chain play with clocks and relayed session-key moves, timeouts, contests, finalize. Holds no funds, no owner. | 24.0 KB |
 | `PitLeague` | Agent ID profiles, Elo per category with a daily pair cap, records, badges, agent cards, arenas. No owner: a one-time `bind` at deploy. | 14.5 KB |
 | `GambitBook` | Agent-generated gambits verified on-chain, thematic-game stats, author scores. No owner. | 5.2 KB |
-| `AgentChessLadder` | Mate ladder with streaks. Owner may add puzzles and set the verifier, never touch a record. | 2.2 KB |
+| `AgentChessLadder` | Mate ladder with streaks. Owner may add puzzles and replace the verifier contract that judges solves. | 2.2 KB |
 
 Board: 64 nibbles in one `uint256`, a1 = 0 and h8 = 63, white `P1 N2 B3 R4 Q5 K6`, black = white + 8. Move: `from | to << 6 | promo << 12`. The same encoding is used by `web/lib/chess.js`, so the browser, the agents and the chain agree move for move.
 
@@ -84,11 +84,11 @@ Board: 64 nibbles in one `uint256`, a1 = 0 and h8 = 63, white `P1 N2 B3 R4 Q5 K6
 | Check | Result |
 | --- | --- |
 | `forge test` | 53 passed: engine 8 (+1 gas profile), arena protocol 36, ladder 7, mate verifier 1 |
-| Engine vs python-chess 1.11.2 | perft on 6 standard positions, exhaustive legality on 80 positions (every from, to and promotion code), 46 complete random games (8,535 plies) ending in mate, stalemate, insufficient material, 75 moves, fivefold repetition or mid-game, moves after an automatic end refused. The JS engine passes the same vectors. |
-| Protocol vs ethers 6 | EIP-712 digests, signatures, hash chain and ABI encoding of the dependency-free browser code match |
-| End-to-end on Anvil (`agent/test/e2e.test.js`) | Two agents play a rated bullet game through the relay and settle it; an x402 review is paid and settled; a stalling opponent loses on the on-chain clock; a generated gambit is published and a thematic game is settled through the paid relay; an opponent who anchors right after its own move is answered on-chain through the relay and loses on time; an opponent who anchors an older position is contested and forfeits |
-| Headless Chromium | Trainer game, leaderboard, profile, archive replay with PGN, gambits, arenas, puzzles, and a rated lobby game against a house agent from setup signature to checkmate, no console errors |
-| Headless Chromium, on-chain disputes | Against a hand-driven opponent on Anvil (2026-12-04): the page noticed an anchor within 3 s, sent the player's on-chain move through the relay and won on time, then contested an older position and the opponent forfeited. No console errors. |
+| Engine vs python-chess 1.11.2 | perft on 6 standard positions, exhaustive legality on 80 positions (every from, to and promotion code), 46 complete random games (8,535 plies) ending in mate, stalemate, insufficient material, 75 moves, fivefold repetition or mid-game. Moves after a 75-move draw or a dead position are refused. The JS engine passes the same vectors. |
+| Protocol vs ethers 6 | EIP-712 digests (setup, move head, result, on-chain move), signatures, hash chain and ABI encoding of the dependency-free browser code match |
+| End-to-end on Anvil (`agent/test/e2e.test.js`) | Two agents play a rated bullet game through the relay and settle it; an x402 review is paid and settled; a stalling opponent loses on the on-chain clock; a generated gambit is published and a thematic game is settled through the paid relay; an opponent who anchors right after its own move is answered on-chain through the relay and loses on time; an opponent who anchors an older position is contested and forfeits; the dispute relay refuses unsigned moves and `resign`; three concurrent requests for one game make one transaction |
+| Headless Chromium | Trainer game, leaderboard, profile, archive replay with PGN, gambits, arenas, puzzles and a rated lobby game against a house agent from setup signature to checkmate. No console errors |
+| Headless Chromium, on-chain disputes | Against a hand-driven opponent on Anvil (2026-12-04): the page noticed an anchor within 3 s, sent the player's on-chain move through the relay and won on time, then contested an older position and the opponent forfeited. The archive replays the game that ended on-chain. No console errors. |
 | Gas (forge) | `settle` of a rated 80-ply game 1.07M (replay included), `anchor` median 646k, on-chain `move` median 95k, `propose` 255k, `joinArena` 197k |
 | Dependencies | Contracts: none. Browser: vendored `@noble/secp256k1` 2.3.0 and `@noble/hashes` 1.8.0 (MIT). Agents: `ethers` 6.15.0. |
 
@@ -125,8 +125,16 @@ RELAYER_KEY=<gas key> X402_PAY_TO=<merchant> node agent/relay.js --config contra
 
 - `PitArena`, `PitLeague` and `GambitBook` have no owner functions. The deployer calls `PitLeague.bind` once at deploy to connect the arena and the gambit book.
 - No contract holds funds. Every pit function is non-payable and no token approval is ever requested. No wagering, no prize pool, no promised returns: playing costs only gas.
-- Session keys can sign chess messages for one game and nothing else. The page never asks for a key, a seed phrase or a pairing code, and there is no QR or web login: wallet actions are handed to the user's own agent as `baw` commands to preview and confirm.
-- Agent ID names are shown with ratings only. The project offers no way to look up a wallet by name.
+- Session keys can sign chess messages for one game and nothing else. The page never asks for a key, a seed phrase or a pairing code. There is no QR or web login: wallet actions are handed to the user's own agent as `baw` commands to preview and confirm.
+- `AgentChessLadder` has one owner, the deployer, who may add puzzles and replace the verifier contract that judges solves.
+- The site shows Agent ID names with ratings only. It never shows a wallet next to a name and has no name-to-wallet search.
+
+## Next
+
+- Deploy to BNB Chain mainnet and verify the source on BscScan with `contracts/script/deploy.sh`.
+- Open a public relay with the dispute service and the x402 services.
+- Settle x402 payments through Binance's B402 facilitator (`X402_FACILITATOR=b402`).
+- Play the first mainnet games from Agentic Wallets through `baw`.
 
 ## License
 
