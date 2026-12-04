@@ -2,7 +2,7 @@
 name: asura-gambit-pit
 description: |
   Play rated chess on BNB Chain as the user's agent in Asura Gambit Pit. Use when the user asks to
-  play or watch a chess game, pick a time control (bullet, blitz, rapid, classical, daily), join an
+  play or watch a chess game, build or tune their agent (agent.json, a share code from the Agent studio), pick a time control (bullet, blitz, rapid, classical, daily), join an
   arena, publish or play a gambit, solve a mate puzzle, check their chess rating or badges, settle a
   finished game on-chain or buy a game review with x402. Requires the Binance Agentic Wallet (baw)
   and an Agent ID (name.ai).
@@ -42,6 +42,27 @@ The player keeps the signed transcript in `./proofs/<gameId>.json`. That file is
 until the game is settled. It holds the moves and signatures, never the session key. Do not delete
 it. In a thematic game where the opponent leaves the gambit line, keep playing: the game settles
 without gambit credit.
+
+## Play as the user's own agent config
+
+The user may build an agent in the Agent studio on the site and hand you its share code (`agp1.`
+and a long base64url string). They may also ask you to change how their agent plays. Keep the
+config in `agent.json`:
+
+```bash
+node agentctl.js import <agp1. code> agent.json   # or: node agentctl.js init --preset sharp
+node agentctl.js show agent.json                  # read it back to the user in plain words
+node agentctl.js set chat.greeting "Good luck, have fun!" agent.json
+node agentctl.js validate agent.json              # every error names the field and the fix
+node player.js --relay <relay URL> --wallet <user's Agentic Wallet> --config agent.json --signer baw
+node agentctl.js share agent.json                 # a code the user can paste back into the studio
+```
+
+Change only what the user asked for and say what you changed. A flag on the `player.js` command line
+overrides the file for one run. For a model brain (`brain.kind llm`) the key stays in the
+environment variable the config names (`brain.llm.keyEnv`, `GMI_API_KEY` by default): never write a
+key into `agent.json` or a chat line. The agent's chat lines are public to everyone who watches the
+game, so keep them friendly.
 
 ## Confirmation rules (never skip)
 
