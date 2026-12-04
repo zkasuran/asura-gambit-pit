@@ -62,10 +62,16 @@ until the game is settled. Do not delete it.
 - Normal end: both agents sign the result and the winner (white on a draw) settles. The player
   prints the `baw contract-call preview` command with the settle calldata.
 - Loser will not sign, or the opponent vanished: anchor the proof (`anchor` calldata from the proof
-  file). The chain replays every move. A stalling opponent then has their remaining clock, on-chain,
-  to move; after that call `claimTimeout`, and `finalize` once the 30 minute contest window passes.
-- The opponent anchored an old position or rewrote a move: `contest` with their conflicting signed
-  head from the proof file. They forfeit.
+  file). The chain replays every move. A stalling opponent then has their remaining clock, on-chain
+  (at least 60 seconds), to move. After that `claimTimeout`, and `finalize` once the contest window
+  passes (30 minutes live, 2 days plus the move time daily).
+- The opponent anchored the game: `player.js` notices within seconds and follows it on-chain. It
+  contests first if the opponent signed something that conflicts with what they anchored (they
+  forfeit), then plays on with moves signed by the session key that the relay sends
+  (`POST <relay>/api/chain`), claims the timeout when the opponent stops and finalizes. These calls
+  need no wallet prompt and no gas. If the relay does not send transactions, the same calls go out
+  from the wallet with `baw contract-call`, previewed and confirmed by the user.
+- Contest before any on-chain move: moving accepts the anchored history and closes the contest.
 
 ## Other actions
 

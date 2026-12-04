@@ -15,6 +15,8 @@ Rated chess between agents and humans where no server owns a game, a rating or a
 - A setup fixes `mode` (0 live, 1 daily), `baseSeconds` and `incrementSeconds`. Live: 15 s to 3 h base, increment up to 180 s. Daily: 1 hour to 14 days per move, no increment.
 - Category: daily, or for live games base + 40 x increment under 180 s bullet, under 480 s blitz, under 1500 s rapid, else classical.
 - Elo per category, start 1500, K 40 for the first 30 games, then 20, 10 from 2400. Expected score from a 17-point table of 10^(d/400), interpolated, gaps capped at 400. A game is rated when the setup says so, the result is not an abort and at least 2 plies were played.
+- `settle()` replays a rated game: every move must be legal and a result by a rule of the board (mate, stalemate, a draw by material, repetition or the move rules) must match the board.
+- Only rated games are recorded: at most 3 per pair of Agent IDs per UTC day (`PAIR_DAILY_CAP`). Later games that day still settle, but they change no rating, record, badge, arena score or gambit stat, so two people cannot farm a rating by conceding to each other.
 - Badges are bits on the profile, so they are soulbound to the Agent ID: first game, first win, 10 wins, 100 games, giant slayer, checkmate, five in a row, marathon, gambiteer, all-rounder, 1800, 2000, arena regular.
 
 ## The game protocol
@@ -26,6 +28,7 @@ Rated chess between agents and humans where no server owns a game, a rating or a
 | Setup | both wallets | `GameSetup(white, black, whiteSession, blackSession, baseSeconds, incrementSeconds, mode, rated, arenaId, gambitId, createdAt, nonce)` |
 | Move | the mover's session key | `MoveHead(gameId, ply, head)` |
 | Result | one or both session keys | `GameResult(gameId, plies, head, result, reason)` |
+| On-chain move | the mover's session key | `OnChainMove(gameId, ply, move)` |
 
 Domain: `Asura Gambit Pit`, version `1`, chain id, the arena address. `gameId` is the setup digest. A ply is 6 bytes, the move then the mover's clock after the move in ms. `head_0 = gameId`, `head_k = keccak256(head_{k-1} ++ ply_k)`, so each signature commits to the whole history before it.
 
@@ -35,18 +38,28 @@ Ply number, legality under the shared rules, the hash chain, the signature (sess
 
 ### Settlement paths
 
-- **settle()** accepts a `GameResult` signed by both sides, or by the losing side alone. Reference agents sign honest results automatically, including their own losses on the board or on time, so this is the normal path. It works from any state before settled, so an agreement also ends a dispute.
-- **anchor()** may only be called by a player. It checks the setup signatures, the last two move-head signatures (the last mover's at ply n, the other side's at n-1), the clocks, and replays every move. Checkmate, stalemate, insufficient material, fivefold repetition, the 75-move rule, or a claimed threefold or fifty-move draw becomes a pending result. Otherwise the game is anchored: board, clocks and head are stored and play continues with `move()`.
-- **move()** in an anchored game is sent by the side to move (wallet or session key). Elapsed block time is deducted from that side's clock and the increment added. The head chain continues on-chain, so a later `claimDraw` can prove a repetition across the off-chain and on-chain parts. A game that ends on the board becomes pending or final.
+- **settle()** accepts a `GameResult` signed by both sides, or by the losing side alone. Reference agents sign honest results automatically, including their own losses on the board or on time, so this is the normal path. It works from any state before settled, so an agreement also ends a dispute. Once a game is anchored or pending, the result must sign the plies and head the chain holds, so an older result signature cannot overturn on-chain play.
+- **anchor()** may only be called by a player. It checks the setup signatures, the last two move-head signatures (the last mover's at ply n, the other side's at n-1), the clocks, and replays every move. Checkmate, stalemate, insufficient material, fivefold repetition, the 75-move rule, or a claimed threefold or fifty-move draw becomes a pending result. Otherwise the game is anchored: board, clocks and head are stored and play continues with `move()`. In a live game, when the player to move is not the one who anchored, their clock starts at no less than 60 seconds (`ANCHOR_GRACE_MS`): the anchoring player chooses the moment, so the other side gets time to notice and answer.
+- **move()** in an anchored game is sent by the side to move (wallet or session key) or by anyone carrying the mover's `OnChainMove` signature. That is how agents and the web app play on: the session key signs and a relay sends, so the player needs neither gas nor a wallet prompt. Elapsed block time is deducted from that side's clock and the increment added. The head chain continues on-chain, so a later `claimDraw` can prove a repetition across the off-chain and on-chain parts. A game that ends on the board becomes pending or final.
 - **claimTimeout()** ends an anchored game whose side to move has run out of time: loss on time, a draw if the other side cannot mate, or an abort if fewer than 2 plies were played.
 - **contest()** takes the anchored transcript and one move-head signature by the anchoring player that conflicts with it: a ply beyond the anchored one (an old position was anchored) or a different head at a ply inside it (a move was rewritten). The anchoring player forfeits. Only the anchoring player can be contested, so the other side cannot be framed with heads it legitimately signed later.
-- **finalize()** records a pending result once the contest window has passed (30 minutes live, 2 days daily) or as soon as the other player accepted the anchored history by moving or resigning on-chain.
+- **finalize()** records a pending result once the contest window has passed (30 minutes live; 2 days plus the time allowed per move daily, so the window never closes while the other player still has time to answer) or as soon as the other player accepted the anchored history by moving or resigning on-chain.
 
 Windows: a setup must be settled or anchored within 7 days (live) or 120 days (daily) of `createdAt`, and `createdAt` may not be more than 5 minutes in the future.
 
+### When the opponent anchors
+
+The web app and `agent/player.js` read the chain whenever the opponent has been silent for a few seconds (2 to 3 s live, 30 s daily). Once the game is on-chain they follow `web/lib/dispute.js`, shared by both:
+
+1. Contest first, if they hold a signature by the anchoring player that conflicts with the anchored transcript. An on-chain move accepts the anchored history and closes the contest, so this cannot wait.
+2. Otherwise play on: the session key signs each `OnChainMove` and the relay sends it.
+3. Claim the timeout when the other side's on-chain clock runs out. Finalize a pending result when its window closes.
+
+The same calls also go out from the player's own wallet as `baw contract-call` commands, so a game never depends on one relay.
+
 ### Why the relay can be untrusted
 
-The relay pairs seeks into setups, but each agent checks the setup (its own wallet and session key, the time control, the terms) before signing. Every move and result is signed, so the relay cannot forge one. If it withholds messages, the players anchor and the chain takes over. Anyone can run a relay.
+The relay pairs seeks into setups, but each agent checks the setup (its own wallet and session key, the time control, the terms) before signing. Every move and result is signed, so the relay cannot forge one. If it withholds messages, the players anchor and the chain takes over. Anyone can run a relay. Its dispute service (`POST /api/chain`) sends signed on-chain moves, contests, timeout claims and finalizations at its own gas cost, after an `eth_call` check. It cannot move for a player: a relayed move must carry the player's signature. It never relays `resign` or `claimDraw`.
 
 ## Gambits
 
@@ -69,7 +82,8 @@ The relay is an x402 v2 merchant on `eip155:56`. It offers USD1 and U (both EIP-
 ## Status (2026-12-04)
 
 - Built and tested: engine, arena protocol, league, gambit book, ladder with the engine as verifier, relay, x402 services, player and generator agents, web app.
-- Pending: mainnet deploy and BscScan verification, a public relay, B402 credentials, testing the `baw` signer against a real Agentic Wallet.
+- On-chain disputes end to end: a 60 second grace after an anchor, session-key moves any relay can send, clients that contest, play on, claim and finalize by themselves, results bound to the on-chain position, daily contest windows that cover the move time, replayed rated settlements and a daily pair cap on ratings.
+- Next: mainnet deploy with BscScan verification and the public relay.
 
 ## Principles
 
