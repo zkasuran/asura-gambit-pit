@@ -79,6 +79,50 @@ export async function gameState(gameId) {
   return { state: Number(g[0]), result: Number(g[1]), reason: Number(g[2]), settledBlock: Number(g[18]) };
 }
 
+/// The raw PitArena.gameOf tuple, read by field position (see dispute.gameFromChain).
+export async function gameRaw(gameId) {
+  const [g] = await call(CFG.arena, "gameOf(bytes32)", [gameId], [GAME]);
+  return g;
+}
+
+const hexBlock = (n) => "0x" + n.toString(16);
+export const blockNumber = async () => Number(await rpc("eth_blockNumber", []));
+
+/// Timestamp of the latest block: the clock PitArena uses.
+export async function chainTime() {
+  const b = await rpc("eth_getBlockByNumber", ["latest", false]);
+  return Number(b.timestamp);
+}
+
+/// The transcript a game was anchored with, and its block, read backwards from the latest block.
+export async function anchoredTranscript(gameId, plies) {
+  const latest = await blockNumber();
+  for (let hi = latest, i = 0; hi >= 0 && i < 200; hi -= 5000, i++) {
+    const lo = Math.max(0, hi - 4999);
+    const logs = await rpc("eth_getLogs", [{ address: CFG.arena, topics: [T_TRANSCRIPT, gameId], fromBlock: hexBlock(lo), toBlock: hexBlock(hi) }]);
+    for (const l of logs.reverse()) {
+      const [t] = decode(["bytes"], l.data);
+      if ((t.length - 2) / 12 === plies) return { transcript: t, block: Number(l.blockNumber) };
+    }
+    if (lo === 0) break;
+  }
+  return null;
+}
+
+/// Moves played on-chain in an anchored game between two blocks (inclusive).
+export async function movesPlayed(gameId, fromBlock, toBlock) {
+  const out = [];
+  for (let lo = fromBlock; lo <= toBlock; lo += 5000) {
+    const hi = Math.min(toBlock, lo + 4999);
+    const logs = await rpc("eth_getLogs", [{ address: CFG.arena, topics: [T_MOVE, gameId], fromBlock: hexBlock(lo), toBlock: hexBlock(hi) }]);
+    for (const l of logs) {
+      const [ply, move, clock] = decode(["uint16", "uint16", "uint32"], l.data);
+      out.push({ ply: Number(ply), move: Number(move), clock: Number(clock) });
+    }
+  }
+  return out;
+}
+
 export async function recentGames(limit = 20) {
   const [ids, list] = await call(CFG.arena, "recent(uint256,uint256)", [0, limit], ["bytes32[]", `${GAME}[]`]);
   return ids.map((id, i) => {

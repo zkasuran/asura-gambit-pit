@@ -163,6 +163,13 @@ export class GameSession {
     this.foreignHeads.push({ ply: Number(ply), head, sig });
   }
 
+  /// Sign a move for the game once it is anchored (PitArena.move). `ply` is the ply the move
+  /// becomes on-chain. Anyone may send the signature, so a relay pays the gas.
+  async signOnChainMove(ply, mv) {
+    if (this.me === null || !this.sessionKey) throw new ProtocolError("Spectator");
+    return P.signDigest(this.sessionKey.priv, P.onChainMoveDigest(this.chainId, this.arena, this.gameId, ply, mv));
+  }
+
   // ---------------------------------------------------------------- endings
 
   /// The rules verdict for the current position (what anchor() would decide).

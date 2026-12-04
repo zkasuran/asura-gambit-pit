@@ -7,7 +7,7 @@ import { SETUP_TUPLE, setupTypedData, walletSignature, gameIdOf } from "../../we
 export const ARENA_ABI = [
   `function settle(${SETUP_TUPLE} s, bytes sigW, bytes sigB, bytes t, uint8 result, uint8 reason, bytes rw, bytes rb)`,
   `function anchor(${SETUP_TUPLE} s, bytes sigW, bytes sigB, bytes t, bytes sigLast, bytes sigPrev, bool drawClaim)`,
-  "function move(bytes32 gameId, uint16 mv)",
+  "function move(bytes32 gameId, uint16 mv, bytes sig)",
   "function resign(bytes32 gameId)",
   "function claimTimeout(bytes32 gameId)",
   "function claimDraw(bytes32 gameId, bytes t)",

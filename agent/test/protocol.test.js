@@ -31,7 +31,7 @@ test("gameId equals the ethers EIP-712 digest of GameSetup", () => {
   assert.equal(P.gameIdOf(setup, CHAIN, ARENA), want);
 });
 
-test("MoveHead and GameResult digests match ethers", () => {
+test("MoveHead, GameResult and OnChainMove digests match ethers", () => {
   const gid = P.gameIdOf(setup, CHAIN, ARENA);
   const head = ek("0x1234");
   const domain = { name: "Asura Gambit Pit", version: "1", chainId: CHAIN, verifyingContract: ARENA };
@@ -47,6 +47,9 @@ test("MoveHead and GameResult digests match ethers", () => {
     P.resultDigest(CHAIN, ARENA, gid, 40, head, 1, 2),
     TypedDataEncoder.hash(domain, rTypes, { gameId: gid, plies: 40, head, result: 1, reason: 2 }),
   );
+  const mTypes = { OnChainMove: [{ name: "gameId", type: "bytes32" }, { name: "ply", type: "uint16" }, { name: "move", type: "uint16" }] };
+  assert.equal(P.onChainMoveDigest(CHAIN, ARENA, gid, 41, 0x0a1c), TypedDataEncoder.hash(domain, mTypes, { gameId: gid, ply: 41, move: 0x0a1c }));
+  assert.notEqual(P.onChainMoveDigest(CHAIN, ARENA, gid, 41, 0x0a1c), P.headDigest(CHAIN, ARENA, gid, 41, head), "domain separated from MoveHead");
 });
 
 test("wallet typed-data signatures recover and normalise", async () => {

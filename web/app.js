@@ -4,6 +4,7 @@
 import * as chess from "./lib/chess.js";
 import * as P from "./lib/protocol.js";
 import { GameSession } from "./lib/session.js";
+import * as D from "./lib/dispute.js";
 import { LEVELS } from "./lib/engine.js";
 import { encodeCall } from "./lib/abi.js";
 import { Board } from "./ui-board.js";
@@ -291,13 +292,19 @@ function renderProof() {
     add("Plies", String(g.moves.length));
     return;
   }
-  $("proofTag").textContent = s.settleable ? "ready to settle" : s.started ? "signed, in play" : "awaiting signatures";
+  $("proofTag").textContent = g.chain ? "on BNB Chain" : s.settleable ? "ready to settle" : s.started ? "signed, in play" : "awaiting signatures";
   add("Game id", short(s.gameId, 8));
   add("Plies", String(s.plies.length));
   add("Head", short(s.heads[s.plies.length], 8));
   add("Setup signatures", `white ${s.setupSigs.white ? "signed" : "pending"}, black ${s.setupSigs.black ? "signed" : "pending"}`);
   add("Move signatures", String(Object.keys(s.headSigs).length));
   add("Result", s.result ? `${RESULT_TEXT[s.result.result]} by ${chess.REASON_TEXT[s.result.reason]}` : "game in progress");
+  if (g.chain) {
+    const c = g.chain;
+    const by = c.anchorer === g.me + 1 ? "you" : "your opponent";
+    const n = c.plies - c.anchoredPlies;
+    add("On-chain", `${["", "in play", "pending", "settled"][c.state]}. Anchored by ${by} at ply ${c.anchoredPlies}, ${n} ${n === 1 ? "ply" : "plies"} played on-chain`);
+  }
   add("Stored", "this browser (localStorage), until settled");
 }
 
@@ -434,7 +441,7 @@ function startTrainer() {
 async function api(method, path, body) {
   const r = await fetch(relayBase + path, { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `relay HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j.error || `relay HTTP ${r.status}`), { status: r.status });
   return j;
 }
 
@@ -461,6 +468,9 @@ class LobbyGame {
     this.sentResult = false;
     this.drawOffered = false;
     this.handles = ["White", "Black"];
+    this.lastProgress = Date.now();
+    this.lastChainCheck = 0;
+    this.chain = null; // PitArena state once the game is on-chain
     this.persist();
     this.es = new EventSource(`${relayBase}/api/events?channel=game:${session.gameId}`);
     this.es.onmessage = (e) => this.onMessage(JSON.parse(e.data));
@@ -472,15 +482,21 @@ class LobbyGame {
   }
 
   turn() {
-    return this.session.turn;
+    return this.chain ? D.sideToMove(this.chain) : this.session.turn;
   }
 
   canMove() {
+    if (this.chain) return !this.over && !!this.chainPlan && this.chainPlan.kind === "move";
     return this.session.started && !this.over && this.session.turn === this.me && !this.sentResult;
   }
 
   clockOf(side) {
-    return this.daily ? null : this.session.clockOf(side);
+    if (this.daily) return null;
+    if (!this.chain) return this.session.clockOf(side);
+    const g = this.chain;
+    if (g.state === D.STATE.ANCHORED && D.sideToMove(g) === side) return D.timeLeftMs(g, this.chainAt + (Date.now() - this.chainReadAt) / 1000);
+    if (g.state === D.STATE.SETTLED && g.reason === chess.REASON.TIMEOUT && g.result === (side === 0 ? 2 : 1)) return 0; // flagged
+    return side === 0 ? g.clockWhite : g.clockBlack;
   }
 
   persist() {
@@ -507,10 +523,13 @@ class LobbyGame {
     const s = this.session;
     // keep every signed head the opponent sends, accepted or not: it is contest evidence
     if (m.type === "move" && m.head && m.sig && Number(m.ply) > s.plies.length && s.turn !== this.me) s.rememberHead(m.ply, m.head, m.sig);
+    if (m.type === "chain") (this.chain ? this.chainStep() : this.checkChain()).catch(showError);
+    if (this.chain) return;
     try {
       if (m.type === "setupSig" && m.side !== this.me) s.addSetupSignature(m.side, m.sig);
       else if (m.type === "move" && Number(m.ply) === s.plies.length + 1 && s.turn !== this.me) {
         s.receiveMove(m);
+        this.lastProgress = Date.now();
       } else if (m.type === "result" && m.side !== this.me) s.receiveResult(m, m.side);
       else if (m.type === "offer" && m.side !== this.me && m.what === "draw") {
         this.drawOffered = true;
@@ -546,6 +565,16 @@ class LobbyGame {
 
   refresh() {
     const s = this.session;
+    if (this.chain) {
+      const moves = this.chainMoveList();
+      board.set(this.pendingPos || D.positionOf(this.chain), moves.length ? moves[moves.length - 1] : null);
+      renderMoves(moves);
+      renderStrips();
+      renderProof();
+      $("btnResign").disabled = !!this.over;
+      $("btnDraw").disabled = true;
+      return;
+    }
     board.set(s.position, s.plies.length ? s.plies[s.plies.length - 1].move : null);
     renderMoves(s.plies.map((p) => p.move));
     renderStrips();
@@ -555,6 +584,8 @@ class LobbyGame {
   }
 
   async move(mv) {
+    if (this.chain) return this.chainMove(mv);
+    this.lastProgress = Date.now();
     const msg = await this.session.makeMove(mv);
     this.refresh();
     await this.post(msg);
@@ -563,6 +594,13 @@ class LobbyGame {
 
   tick() {
     const s = this.session;
+    if (this.chain) return renderStrips();
+    const every = this.daily ? 30000 : 3000;
+    if (s.started && !this.over && Date.now() - this.lastProgress > every && Date.now() - this.lastChainCheck > every) {
+      // a silent opponent may have put the game on-chain, where your clock runs
+      this.lastChainCheck = Date.now();
+      this.checkChain();
+    }
     if (!s.started || this.over) return renderStrips();
     if (s.live && !this.sentResult) {
       if (s.turn === this.me && s.clockOf(this.me) <= 0) {
@@ -576,6 +614,15 @@ class LobbyGame {
   }
 
   async resign() {
+    if (this.chain) {
+      const cmd = $("settleCmd");
+      cmd.hidden = false;
+      cmd.textContent =
+        "# Resigning an on-chain game needs your wallet. Your Agentic Wallet previews it, you confirm.\n" +
+        P.bawContractCallCommand(CFG.chainId, this.wallet, CFG.arena, P.resignCalldata(this.session.gameId)) +
+        "\n\n# then, with the requestId from the preview:\nbaw contract-call execute --requestId <requestId> --json";
+      return;
+    }
     if (this.sentResult) return;
     await this.sendResult(this.me === 0 ? chess.RESULT.BLACK_WINS : chess.RESULT.WHITE_WINS, chess.REASON.RESIGN);
     await this.afterChange();
@@ -621,7 +668,9 @@ class LobbyGame {
     cmd.textContent =
       "# 1. anchor the game (the chain replays every move)\n" +
       P.bawContractCallCommand(CFG.chainId, this.wallet, CFG.arena, this.session.anchorCalldata()) +
-      "\n\n# 2. when their on-chain clock runs out\n" +
+      "\n\n# Once the anchor is mined this page claims the timeout and finalizes through the relay.\n" +
+      "# If the relay cannot send them, these are the same calls from your wallet:\n" +
+      "# 2. when their on-chain clock runs out\n" +
       P.bawContractCallCommand(CFG.chainId, this.wallet, CFG.arena, P.claimTimeoutCalldata(gid)) +
       "\n\n# 3. after the 30 minute contest window\n" +
       P.bawContractCallCommand(CFG.chainId, this.wallet, CFG.arena, P.finalizeCalldata(gid));
@@ -635,8 +684,145 @@ class LobbyGame {
     } catch {}
   }
 
+  // ---------------------------------------------------------------- the game on-chain
+
+  /// Look at the chain. If the game was anchored, the chain keeps the clock from now on.
+  async checkChain() {
+    if (this.chain || this.checking || !data.live()) return;
+    this.checking = true;
+    try {
+      const g = D.gameFromChain(await data.gameRaw(this.session.gameId));
+      if (g.state !== D.STATE.NONE) await this.enterChain(g);
+    } catch {
+      // the chain is out of reach for now: the next tick looks again
+    } finally {
+      this.checking = false;
+    }
+  }
+
+  async enterChain(g) {
+    this.chain = g;
+    this.chainMoves = [];
+    this.chainAt = await data.chainTime();
+    this.chainReadAt = Date.now();
+    setBanner(
+      g.anchorer === 2 - this.me
+        ? "Your opponent put this game on BNB Chain, so the chain keeps the clock now. Your moves are signed in this tab and the relay sends them: no wallet prompt, no gas."
+        : "This game is on BNB Chain now, and the chain keeps the clock.",
+      "warn",
+    );
+    this.chainTimer = setInterval(() => this.chainStep().catch(showError), this.daily ? 30000 : 1500);
+    await this.chainStep();
+  }
+
+  /// Read the chain and take the next step: contest a dishonest anchor, wait or move, claim a
+  /// timeout, finalize. The decisions are shared with the reference agents (lib/dispute.js).
+  async chainStep() {
+    if (this.stepping || this.over) return;
+    this.stepping = true;
+    try {
+      const gid = this.session.gameId;
+      const g = D.gameFromChain(await data.gameRaw(gid));
+      this.chain = g;
+      this.chainAt = await data.chainTime();
+      this.chainReadAt = Date.now();
+      if (!this.anchoredTried) {
+        this.anchoredTried = true;
+        const found = await data.anchoredTranscript(gid, g.anchoredPlies).catch(() => null);
+        const ok = found && P.headChain(gid, P.parseTranscript(found.transcript))[g.anchoredPlies] === g.anchoredHead;
+        const local = D.localAnchoredTranscript(this.session, g);
+        this.anchored = ok ? found : local ? { transcript: local, block: null } : null;
+        this.scanFrom = ok ? found.block : null;
+      }
+      if (this.scanFrom !== null && g.plies > g.anchoredPlies + this.chainMoves.length) {
+        const latest = await data.blockNumber();
+        for (const m of await data.movesPlayed(gid, this.scanFrom, latest)) if (!this.chainMoves.some((x) => x.ply === m.ply)) this.chainMoves.push(m);
+        this.scanFrom = latest + 1;
+      }
+      if (g.state === D.STATE.SETTLED) return this.chainDone(g);
+      this.pendingPos = null;
+      const conflict = this.anchored && g.anchorer === 2 - this.me ? D.findConflict(this.session, this.anchored.transcript, 1 - this.me) : null;
+      const step = D.plan(g, this.me, this.chainAt, conflict);
+      this.chainPlan = step;
+      // a refused call means the state moved first (a move or a claim landed): the next step reads it
+      const send = (calldata) => this.relayCall(calldata).catch((e) => {
+        if (e.status !== 422 && e.status !== 409) throw e;
+      });
+      if (step.kind === "contest") {
+        setBanner("Your opponent put an older position on-chain, which conflicts with a move they signed. Contest sent: they forfeit the game.", "warn");
+        await send(P.contestCalldata(gid, this.anchored.transcript, step.ply, step.head, step.sig));
+      } else if (step.kind === "claimTimeout") {
+        setBanner("Your opponent ran out of time on-chain. Claiming the game.");
+        await send(P.claimTimeoutCalldata(gid));
+      } else if (step.kind === "finalize") {
+        await send(P.finalizeCalldata(gid));
+      } else if (step.kind === "move") {
+        setBanner("Your move. The game is on BNB Chain and your clock runs there: the move is signed in this tab and the relay sends it.");
+      } else if (g.state === D.STATE.PENDING) {
+        setBanner(`${RESULT_TEXT[g.result]} by ${chess.REASON_TEXT[g.reason]} on-chain. It becomes final when the contest window closes.`);
+      }
+    } finally {
+      this.stepping = false;
+      this.refresh();
+    }
+  }
+
+  /// Send a dispute call through the relay, which pays the gas. When the relay cannot send it,
+  /// the same call is handed to your Agentic Wallet as a command to preview and confirm.
+  async relayCall(calldata, walletCalldata = calldata) {
+    try {
+      return await api("POST", "/api/chain", { calldata });
+    } catch (e) {
+      if (!e.status || e.status === 503 || e.status === 404) {
+        const cmd = $("settleCmd");
+        cmd.hidden = false;
+        cmd.textContent =
+          `# The relay could not send this call (${e.message}). Send it from your Agentic Wallet:\n` +
+          P.bawContractCallCommand(CFG.chainId, this.wallet, CFG.arena, walletCalldata) +
+          "\n\n# then, with the requestId from the preview:\nbaw contract-call execute --requestId <requestId> --json";
+      }
+      throw e;
+    }
+  }
+
+  async chainMove(mv) {
+    const g = this.chain;
+    if (!this.chainPlan || this.chainPlan.kind !== "move") return;
+    const r = chess.tryMove(D.positionOf(g), mv);
+    if (!r) return;
+    this.chainPlan = { kind: "sending" };
+    this.pendingPos = r.pos;
+    this.refresh();
+    const sig = await this.session.signOnChainMove(g.plies + 1, mv);
+    try {
+      await this.relayCall(P.moveCalldata(this.session.gameId, mv, sig), P.moveCalldata(this.session.gameId, mv));
+    } catch (e) {
+      this.pendingPos = null;
+      showError(e);
+    }
+    await this.chainStep();
+  }
+
+  /// The moves to list: the anchored transcript, then the moves played on-chain.
+  chainMoveList() {
+    const out = this.anchored
+      ? P.parseTranscript(this.anchored.transcript).map((p) => p.move)
+      : this.session.plies.slice(0, this.chain.anchoredPlies).map((p) => p.move);
+    for (const m of [...(this.chainMoves || [])].sort((a, b) => a.ply - b.ply)) if (m.ply === out.length + 1) out.push(m.move);
+    return out;
+  }
+
+  chainDone(g) {
+    this.over = { result: g.result, reason: g.reason };
+    this.chainPlan = { kind: "done" };
+    clearInterval(this.chainTimer);
+    setBanner(`${RESULT_TEXT[g.result]} by ${chess.REASON_TEXT[g.reason]}, recorded on BNB Chain.`);
+    this.clearLocal();
+  }
+
   stop() {
     clearInterval(this.timer);
+    clearInterval(this.chainTimer);
     this.es.close();
   }
 }
@@ -1027,4 +1213,5 @@ loadGambitOptions();
   if (board.flipped !== (s.me === 1)) board.flip();
   setBanner(s.settleable ? "Your last game is finished but not settled. The proof is kept in this browser." : "Resumed your game from this browser's local proof.");
   g.refresh();
+  if (st.state === 1 || st.state === 2) await g.checkChain();
 })().catch(() => {});

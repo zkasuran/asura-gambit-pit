@@ -1,7 +1,8 @@
 // End-to-end on a local Anvil chain with real transactions: deploy everything, then two reference
 // agents play through the relay with session keys, keep the proof locally and settle on-chain.
 // Covers: agreed settlement, x402-paid review, x402-paid settlement relay, a stalling opponent
-// beaten on the on-chain clock, agent-generated gambits and a thematic game.
+// beaten on the on-chain clock, agent-generated gambits and a thematic game, and an opponent who
+// anchors to win on time or to take back moves, answered by the agent on-chain through the relay.
 // Needs anvil: ANVIL=/path/to/anvil node --test test/e2e.test.js
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -13,6 +14,9 @@ import { fileURLToPath } from "node:url";
 import { ContractFactory, JsonRpcProvider, Wallet, Contract, NonceManager } from "ethers";
 import { createRelay } from "../relay.js";
 import { playGame } from "../player.js";
+import { RelayClient } from "../lib/relayClient.js";
+import { GameSession } from "../../web/lib/session.js";
+import { bestMove } from "../../web/lib/engine.js";
 import { generateGambits } from "../generator.js";
 import { KeySigner, contracts } from "../lib/chain.js";
 import { signExactPayment, x402Fetch } from "../lib/x402.js";
@@ -31,6 +35,8 @@ const KEYS = [
   "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
   "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
   "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
+  "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
+  "0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e",
 ];
 
 let anvil;
@@ -93,6 +99,7 @@ before(async () => {
     await (await aid.register(w.address, handles[i])).wait();
     await (await usd.mint(w.address, 10n ** 20n)).wait();
   }
+  for (const [i, h] of [[5, "carol"], [6, "dave"]]) await (await aid.register(new Wallet(KEYS[i]).address, h)).wait();
   cfg = {
     chainId: 31337,
     rpc: RPC,
@@ -216,4 +223,142 @@ test("a generator agent publishes a gambit, then a thematic game is settled thro
   assert.equal(Number(after.games), 1);
   assert.equal(Number(after.players), 2);
   assert.ok(a.settledTx || b.settledTx);
+});
+
+// ---------------------------------------------------------------- opponents who go on-chain
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/// A hand-driven opponent: accepts an agent's seek through the relay, signs the setup and plays
+/// with its own session key, so a test can make it anchor whenever it likes.
+async function handOpponent(signer, tc) {
+  const rc = new RelayClient(relayUrl);
+  const key = P.newSessionKey();
+  let seek;
+  for (let i = 0; i < 200 && !seek; i++) {
+    const { seeks } = await rc.get("/api/lobby");
+    seek = seeks.find((x) => x.base === tc.base && x.inc === tc.inc && x.mode === tc.mode && !P.sameAddress(x.wallet, signer.address));
+    if (!seek) await sleep(25);
+  }
+  assert.ok(seek, "the agent's seek is in the lobby");
+  const paired = await rc.post(`/api/seeks/${seek.id}/accept`, { wallet: signer.address, session: key.address });
+  const me = P.sameAddress(paired.setup.white, signer.address) ? 0 : 1;
+  const g = new GameSession({ setup: paired.setup, chainId: cfg.chainId, arena: cfg.arena, me, sessionKey: key });
+  const inbox = [];
+  const sub = rc.subscribe("game:" + g.gameId, (m) => inbox.push(m));
+  const post = (m) => rc.post(`/api/games/${g.gameId}/messages`, m);
+  const sig = await signer.signSetup(paired.setup, cfg.chainId, cfg.arena);
+  g.addSetupSignature(me, sig);
+  await post({ type: "setupSig", side: me, sig });
+  const drain = () => {
+    while (inbox.length) {
+      const m = inbox.shift();
+      if (m.type === "setupSig" && m.side !== me) g.addSetupSignature(m.side, m.sig);
+      else if (m.type === "move" && Number(m.ply) === g.plies.length + 1 && g.turn !== me) g.receiveMove(m);
+    }
+  };
+  return {
+    g,
+    me,
+    close: () => sub.close(),
+    /// wait until it is our turn at ply `ply` (1-based ply we are about to play)
+    async waitTurn(ply) {
+      for (let i = 0; i < 400; i++) {
+        drain();
+        if (g.started && g.turn === me && g.plies.length === ply - 1) return;
+        await sleep(25);
+      }
+      throw new Error(`no turn at ply ${ply}`);
+    },
+    /// play one engine move; send it to the relay unless `silent`
+    async move(silent = false) {
+      g.start();
+      const mv = bestMove(g.position, { depth: 1, timeMs: 20 }).move;
+      const msg = await g.makeMove(mv);
+      if (!silent) await post(msg);
+      return msg;
+    },
+  };
+}
+
+async function waitFor(check, what, tries = 400) {
+  for (let i = 0; i < tries; i++) {
+    const v = await check();
+    if (v) return v;
+    await sleep(50);
+  }
+  throw new Error("timed out waiting for " + what);
+}
+
+const BULLET = { base: 60, inc: 0, mode: 0, label: "1+0" };
+const agentOpts = { relay: null, tc: BULLET, seek: true, color: "white", level: 1, thinkMs: 10, chainCheckMs: 300, chainPollMs: 150, log: silent };
+
+test("an opponent who anchors right after its own move cannot win on time: the agent plays on through the relay", async () => {
+  const agent = playGame({ ...agentOpts, relay: relayUrl, config: cfg, signer: player(5) });
+  const dave = player(6);
+  const opp = await handOpponent(dave, BULLET);
+  assert.equal(opp.me, 1, "the hand opponent is black");
+  await opp.waitTurn(2);
+  await opp.move();
+  await opp.waitTurn(4);
+  await opp.move(true); // signs ply 4 but never sends it, then anchors: white's clock runs on-chain now
+  await dave.send(cfg.arena, opp.g.anchorCalldata());
+  opp.close();
+  let g = await c.arena.gameOf(opp.g.gameId);
+  assert.equal(Number(g.state), 1, "anchored with white to move");
+  assert.equal(Number(g.clockWhite), P.ANCHOR_GRACE_MS, "white starts with the grace, not its signed clock");
+
+  // the agent notices, plays ply 5 on-chain with its session key, and the relay pays the gas
+  await waitFor(async () => Number((await c.arena.gameOf(opp.g.gameId)).plies) === 5, "the agent's on-chain move");
+  const played = await waitFor(async () => (await c.arena.queryFilter(c.arena.filters.MovePlayed(opp.g.gameId), 0, await provider.send("eth_blockNumber", [])))[0], "the MovePlayed event");
+  const tx = await provider.getTransaction(played.transactionHash);
+  assert.equal(tx.from, new Wallet(KEYS[4]).address, "sent by the relay");
+
+  // dave stays silent; once his on-chain clock runs out the agent claims the game
+  g = await c.arena.gameOf(opp.g.gameId);
+  await warp(Math.ceil(Number(g.clockBlack) / 1000) + 2);
+  const out = await agent;
+  assert.ok(out.onChain, "finished on-chain");
+  assert.equal(out.result, chess.RESULT.WHITE_WINS);
+  assert.equal(out.reason, chess.REASON.TIMEOUT);
+  g = await c.arena.gameOf(opp.g.gameId);
+  assert.equal(Number(g.state), 3, "settled at once: the agent accepted the history by playing on");
+});
+
+test("an opponent who anchors an older position is contested by the agent and forfeits", async () => {
+  const agent = playGame({ ...agentOpts, relay: relayUrl, config: cfg, signer: player(5) });
+  const dave = player(6);
+  const opp = await handOpponent(dave, BULLET);
+  await opp.waitTurn(2);
+  await opp.move();
+  const sigs2 = { last: opp.g.headSigs[2], prev: opp.g.headSigs[1] };
+  const transcript2 = P.transcriptHex(opp.g.plies.slice(0, 2));
+  await opp.waitTurn(4);
+  await opp.move(); // black signs and sends ply 4...
+  await opp.waitTurn(6);
+  // ...then puts ply 2 on-chain as if ply 4 never happened
+  const s = opp.g;
+  const data = P.anchorCalldata({ setup: s.setup, sigWhite: s.setupSigs.white, sigBlack: s.setupSigs.black, transcript: transcript2, sigLast: sigs2.last, sigPrev: sigs2.prev });
+  await dave.send(cfg.arena, data);
+  opp.close();
+  const out = await agent;
+  assert.ok(out.onChain);
+  assert.equal(out.result, chess.RESULT.WHITE_WINS);
+  assert.equal(out.reason, chess.REASON.FORFEIT, "black forfeits for its own conflicting signature");
+  const g = await c.arena.gameOf(s.gameId);
+  assert.equal(Number(g.state), 3);
+});
+
+test("the dispute relay sends only signed moves, contests, timeout claims and finalizations", async () => {
+  const gid = "0x" + "11".repeat(32);
+  const post = (calldata) => fetch(`${relayUrl}/api/chain`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata }) });
+  let r = await post(P.moveCalldata(gid, 12 | (28 << 6)));
+  assert.equal(r.status, 400, "a move without the player's signature is refused");
+  assert.match((await r.json()).error, /signature/);
+  r = await post(P.resignCalldata(gid));
+  assert.equal(r.status, 400, "resign is never relayed");
+  r = await post(P.claimTimeoutCalldata(gid));
+  assert.equal(r.status, 422, "a call the chain would refuse costs nothing");
+  const conf = await (await fetch(`${relayUrl}/api/config`)).json();
+  assert.equal(conf.chainRelay, true);
 });

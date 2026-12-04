@@ -7,9 +7,10 @@
 //   - the lobby (open seeks by time control) and live game streams (Server-Sent Events)
 //   - the static web app and a read-only JSON-RPC proxy, so the browser talks to one origin
 //   - x402-paid agent services on BNB Chain: game review, and a settlement relay that pays gas
+//   - a dispute relay for games on-chain: session-signed moves, contests, timeout claims, finalize
 //
 // Usage: node relay.js --config ../deployed.json [--port 8787]
-// Env:   RELAYER_KEY       key that pays gas for /x402/settle and the local facilitator
+// Env:   RELAYER_KEY       key that pays gas for /x402/settle, /api/chain and the local facilitator
 //        X402_PAY_TO       merchant address for x402 payments (default: relayer address)
 //        X402_FACILITATOR  "local" (default) or "b402"; B402_BASE, B402_CLIENT_ID, B402_API_KEY, B402_PEM
 import { createServer } from "node:http";
@@ -350,6 +351,55 @@ export function createRelay(opts) {
     });
   }
 
+  // ---------------------------------------------------------------- dispute relay
+
+  // Sends the calls a player needs once a game is on-chain and pays their gas: moves signed by the
+  // player's session key, contests, timeout claims and finalizations. Each call is checked with
+  // eth_call first, and a move must carry the player's signature, so the relay never moves for
+  // anyone, even when its own key is also a player. resign and claimDraw are never relayed.
+  const relayable = new Map(["move", "contest", "claimTimeout", "finalize"].map((n) => [arenaIface.getFunction(n).selector, n]));
+  const relayedPerGame = new Map();
+
+  async function relayChainCall(b) {
+    if (!relayer || !provider) throw bad("this relay does not send transactions", 503);
+    const data = String(b.calldata || "").toLowerCase();
+    const name = relayable.get(data.slice(0, 10));
+    if (!HEX.test(data) || data.length < 74 || data.length > 2 + 2 * 32768 || !name) {
+      throw bad("only move, contest, claimTimeout and finalize can be relayed");
+    }
+    let args;
+    try {
+      args = arenaIface.decodeFunctionData(name, data);
+    } catch {
+      throw bad("calldata does not decode");
+    }
+    if (name === "move" && args[2] === "0x") throw bad("an on-chain move needs the player's signature");
+    const gameId = String(args[0]).toLowerCase();
+    const n = relayedPerGame.get(gameId) || 0;
+    if (n >= (opts.maxRelayedPerGame || 400)) throw bad("relay limit reached for this game", 429);
+    try {
+      await provider.call({ to: cfg.arena, data, from: relayerAddress });
+    } catch (e) {
+      throw bad("the call would revert on-chain: " + (e.shortMessage || e.message), 422);
+    }
+    relayedPerGame.set(gameId, n + 1);
+    if (relayedPerGame.size > 5000) relayedPerGame.delete(relayedPerGame.keys().next().value);
+    const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
+    try {
+      await tx.wait();
+    } catch {
+      throw bad(`the transaction reverted: ${tx.hash}`, 409);
+    }
+    const room = games.get(gameId);
+    if (room) {
+      const m = { type: "chain", what: name.toLowerCase(), tx: tx.hash, at: Date.now() };
+      room.log.push(m);
+      room.updatedAt = Date.now();
+      publish("game:" + gameId, m);
+    }
+    return { tx: tx.hash, call: name, status: "mined" };
+  }
+
   // ---------------------------------------------------------------- static files
 
   async function serveStatic(req, res, pathname) {
@@ -396,7 +446,7 @@ export function createRelay(opts) {
       }
       if (limited(req)) return json(res, 429, { error: "slow down" });
 
-      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
+      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, chainRelay: !!relayer, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
       if (p === "/api/health") return json(res, 200, { ok: true, games: games.size, seeks: seeks.size });
       if (p === "/api/events" && req.method === "GET") {
         const ch = String(url.searchParams.get("channel") || "lobby");
@@ -438,6 +488,7 @@ export function createRelay(opts) {
         return json(res, 200, { ...roomSummary(room), log: room.log });
       }
       if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, postMessage(m[1], await body(req)));
+      if (p === "/api/chain" && req.method === "POST") return json(res, 200, await relayChainCall(await body(req)));
       if (p === "/rpc" && req.method === "POST") {
         if (!upstreamRpc || upstreamRpc.startsWith("/")) return json(res, 503, { error: "no upstream rpc" });
         const b = await body(req, 256 * 1024);

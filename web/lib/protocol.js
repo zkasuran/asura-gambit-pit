@@ -6,6 +6,8 @@
 //   head_0  = gameId, head_k = keccak256(head_{k-1} ++ ply_k)
 //   each move is followed by a MoveHead(gameId, ply, head) signature from the mover's session key
 //   a finished game is a GameResult(gameId, plies, head, result, reason) signed by both, or by the loser
+//   once a game is anchored, each on-chain move is an OnChainMove(gameId, ply, move) signed by the
+//   mover's session key, which anyone (a relay) may send, so the player needs no gas or wallet prompt
 import { keccak256, hexToBytes, bytesToHex, concat, encode, encodeCall, decode, utf8 } from "./abi.js";
 import * as secp from "../vendor/noble/secp256k1.js";
 
@@ -15,10 +17,19 @@ export const SETUP_TYPE =
   "GameSetup(address white,address black,address whiteSession,address blackSession,uint32 baseSeconds,uint32 incrementSeconds,uint8 mode,bool rated,uint64 arenaId,uint32 gambitId,uint64 createdAt,uint256 nonce)";
 export const HEAD_TYPE = "MoveHead(bytes32 gameId,uint16 ply,bytes32 head)";
 export const RESULT_TYPE = "GameResult(bytes32 gameId,uint16 plies,bytes32 head,uint8 result,uint8 reason)";
+export const MOVE_TYPE = "OnChainMove(bytes32 gameId,uint16 ply,uint16 move)";
 const DOMAIN_TYPE = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
 
 export const LIVE = 0;
 export const DAILY = 1;
+
+// PitArena timing, mirrored here so clients plan with the chain's numbers
+export const ANCHOR_GRACE_MS = 60000; // least time the player to move gets after the other side anchors
+export const LIVE_CONTEST = 30 * 60; // seconds
+export const DAILY_CONTEST = 2 * 86400; // seconds, plus the time allowed per move
+
+/// Seconds after an anchor during which the other player may contest (PitArena._window).
+export const contestWindow = (mode, baseSeconds) => (Number(mode) === LIVE ? LIVE_CONTEST : DAILY_CONTEST + Number(baseSeconds));
 
 const SETUP_FIELDS = [
   ["white", "address"], ["black", "address"], ["whiteSession", "address"], ["blackSession", "address"],
@@ -54,6 +65,11 @@ export function gameIdOf(s, chainId, arena) {
 
 export function headDigest(chainId, arena, gameId, ply, head) {
   return digest(chainId, arena, keccak256(encode(["bytes32", "bytes32", "uint16", "bytes32"], [keccak256(utf8(HEAD_TYPE)), gameId, ply, head])));
+}
+
+/// Digest of an on-chain move in an anchored game. `ply` is the ply the move becomes.
+export function onChainMoveDigest(chainId, arena, gameId, ply, move) {
+  return digest(chainId, arena, keccak256(encode(["bytes32", "bytes32", "uint16", "uint16"], [keccak256(utf8(MOVE_TYPE)), gameId, ply, move])));
 }
 
 export function resultDigest(chainId, arena, gameId, plies, head, result, reason) {
@@ -191,7 +207,7 @@ export function walletSignature(signature, recovery, digestHex, wallet) {
 export const SIG = {
   settle: `settle(${SETUP_TUPLE},bytes,bytes,bytes,uint8,uint8,bytes,bytes)`,
   anchor: `anchor(${SETUP_TUPLE},bytes,bytes,bytes,bytes,bytes,bool)`,
-  move: "move(bytes32,uint16)",
+  move: "move(bytes32,uint16,bytes)",
   resign: "resign(bytes32)",
   claimTimeout: "claimTimeout(bytes32)",
   claimDraw: "claimDraw(bytes32,bytes)",
@@ -210,7 +226,8 @@ export const settleCalldata = (p) =>
 export const anchorCalldata = (p) =>
   encodeCall(SIG.anchor, [setupValues(p.setup), p.sigWhite, p.sigBlack, p.transcript, p.sigLast || "0x", p.sigPrev || "0x", !!p.claimDraw]);
 
-export const moveCalldata = (gameId, mv) => encodeCall(SIG.move, [gameId, mv]);
+/// An on-chain move: with a signature anyone may send it, without one the sender must be the mover.
+export const moveCalldata = (gameId, mv, sig = "0x") => encodeCall(SIG.move, [gameId, mv, sig]);
 export const resignCalldata = (gameId) => encodeCall(SIG.resign, [gameId]);
 export const claimTimeoutCalldata = (gameId) => encodeCall(SIG.claimTimeout, [gameId]);
 export const finalizeCalldata = (gameId) => encodeCall(SIG.finalize, [gameId]);

@@ -4,6 +4,9 @@
 // Your agent plays for you: it joins the lobby for a time control, has your Agentic Wallet sign
 // the game setup once, plays every move with a per-game session key, keeps the signed transcript
 // as a local proof file, and settles the whole game on BNB Chain in one transaction at the end.
+// If the opponent puts the game on-chain (anchor), the agent follows it there: it contests a
+// dishonest anchor, plays on with session-key-signed moves that the relay sends, claims a timeout
+// when the opponent's on-chain clock runs out and finalizes the result.
 //
 //   node player.js --relay https://<relay> --wallet <your Agentic Wallet> --tc 3+2 [--seek]
 //                  [--style solid|sharp|gambit] [--level 1-5] [--casual] [--gambit <id>]
@@ -19,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { GameSession } from "../web/lib/session.js";
 import * as P from "../web/lib/protocol.js";
 import * as chess from "../web/lib/chess.js";
+import * as D from "../web/lib/dispute.js";
 import { bestMove, LEVELS } from "../web/lib/engine.js";
 import { RelayClient } from "./lib/relayClient.js";
 import { BawSigner, KeySigner, contracts, loadConfig } from "./lib/chain.js";
@@ -45,11 +49,24 @@ function matches(seek, want, me) {
   );
 }
 
-/// Play one game. Returns { gameId, result, reason, settledTx, proofFile }.
+/// Play one game. Returns { gameId, result, reason, settledTx, proofFile }, with onChain: true when
+/// the game ended on-chain after an anchor.
 export async function playGame(o) {
+  const cfg = o.config || (await loadConfig(o.relay));
+  // the chain is read while the opponent is silent, to notice when they anchor the game
+  const own = !o.provider && /^https?:\/\//.test(String(cfg.rpc || "")) ? new JsonRpcProvider(cfg.rpc, undefined, { pollingInterval: 500 }) : null;
+  try {
+    return await runGame({ ...o, config: cfg, provider: o.provider || own });
+  } finally {
+    if (own) own.destroy();
+  }
+}
+
+async function runGame(o) {
   const log = o.log || ((...a) => console.log(...a));
   const relay = new RelayClient(o.relay);
-  const cfg = o.config || (await loadConfig(o.relay));
+  const cfg = o.config;
+  const reader = o.provider && cfg.arena ? contracts(cfg, o.provider).arena : null;
   const signer = o.signer;
   const want = { base: o.tc.base, inc: o.tc.inc, mode: o.tc.mode, rated: o.rated !== false, gambitId: o.gambitId || 0, arenaId: o.arenaId || 0 };
   const level = LEVELS[Math.min(4, Math.max(0, (o.level || 3) - 1))];
@@ -125,7 +142,15 @@ export async function playGame(o) {
   let resultSent = false;
   let stalledSince = null;
   let resultWaitSince = null;
+  let lastProgress = Date.now();
+  let lastChainCheck = 0;
+  const chainCheckMs = o.chainCheckMs ?? (g.live ? 2000 : 30000);
   const maxPlies = o.maxPlies || 300;
+  const onChain = () => {
+    sub.close();
+    save();
+    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save });
+  };
 
   const finishWith = async (result, reason) => {
     if (resultSent) return;
@@ -153,6 +178,7 @@ export async function playGame(o) {
           g.receiveMove(m);
           remember();
           stalledSince = null;
+          lastProgress = Date.now();
         } else if (m.type === "result" && m.side !== side) g.receiveResult(m, m.side);
       } catch (e) {
         log(`refused a message: ${e.code || e.message}`);
@@ -197,6 +223,7 @@ export async function playGame(o) {
           continue;
         }
         remember();
+        lastProgress = Date.now();
         await post(msg);
         continue;
       }
@@ -208,6 +235,15 @@ export async function playGame(o) {
           save();
           return { gameId: g.gameId, stalled: true, why: "opponent out of time", session: g, proofFile };
         }
+      }
+    }
+    // a silent opponent may have put the game on-chain, where our clock runs: look, and follow it
+    if (reader && g.started && Date.now() - lastProgress > chainCheckMs && Date.now() - lastChainCheck > chainCheckMs) {
+      lastChainCheck = Date.now();
+      try {
+        if (Number((await reader.gameOf(g.gameId)).state) !== D.STATE.NONE) return await onChain();
+      } catch (e) {
+        log(`chain check failed: ${e.shortMessage || e.message}`);
       }
     }
     if (resultSent && !g.settleable) {
@@ -250,6 +286,99 @@ export async function playGame(o) {
   return { gameId: g.gameId, result: r.result, reason: r.reason, settledTx, proofFile, session: g };
 }
 
+// ---------------------------------------------------------------- on-chain play after an anchor
+
+async function chainNow(provider) {
+  return (await provider.getBlock("latest")).timestamp;
+}
+
+/// The transcript the anchoring player put on-chain: the local proof when it matches, otherwise
+/// the GameTranscript event, read backwards from the latest block.
+async function anchoredTranscript(reader, provider, g, chain) {
+  const local = D.localAnchoredTranscript(g, chain);
+  if (local !== null) return local;
+  const latest = await provider.getBlockNumber();
+  for (let hi = latest, i = 0; hi >= 0 && i < 400; hi -= 5000, i++) {
+    const logs = await reader.queryFilter(reader.filters.GameTranscript(g.gameId), Math.max(0, hi - 4999), hi);
+    for (const l of logs.reverse()) {
+      const t = l.args.transcript;
+      const plies = P.parseTranscript(t);
+      if (plies.length === chain.anchoredPlies && P.headChain(g.gameId, plies)[plies.length] === chain.anchoredHead) return t;
+    }
+  }
+  throw new Error("anchored transcript not found on-chain");
+}
+
+/// Follow a game the chain now referees until it is settled there. Calls go through the relay's
+/// dispute service (it pays the gas). Without one they go from the wallet, which asks the user.
+async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save }) {
+  const provider = o.provider;
+  const send = async (calldata, direct = calldata) => {
+    if (o.chainRelay !== false) {
+      try {
+        return (await relay.post("/api/chain", { calldata })).tx;
+      } catch (e) {
+        // fall back to the wallet only when the relay cannot send (none, an older relay, offline)
+        if (e.status && e.status !== 503 && e.status !== 404) throw e;
+      }
+    }
+    return (await signer.send(cfg.arena, direct)).hash;
+  };
+  const deadline = Date.now() + (o.chainTimeoutMs ?? 12 * 3600 * 1000);
+  const poll = o.chainPollMs ?? (g.live ? 1000 : 30000);
+  let anchored = null;
+  let told = false;
+  for (;;) {
+    const chain = D.gameFromChain(await reader.gameOf(g.gameId));
+    if (chain.state === D.STATE.SETTLED) {
+      save();
+      log(`game over on-chain: ${["", "1-0", "0-1", "1/2-1/2", "aborted"][chain.result]} by ${chess.REASON_TEXT[chain.reason]}`);
+      return { gameId: g.gameId, result: chain.result, reason: chain.reason, settledTx: null, onChain: true, proofFile, session: g };
+    }
+    if (!told) {
+      told = true;
+      log(`the game is on-chain (anchored by ${chain.anchorer === side + 1 ? "us" : "the opponent"} at ply ${chain.anchoredPlies}); following it there`);
+    }
+    if (anchored === null) anchored = await anchoredTranscript(reader, provider, g, chain);
+    const now = await chainNow(provider);
+    const conflict = chain.anchorer === 2 - side ? D.findConflict(g, anchored, 1 - side) : null;
+    const step = D.plan(chain, side, now, conflict);
+    try {
+      if (step.kind === "contest") {
+        log(`the opponent anchored a position that conflicts with their own signature at ply ${step.ply}: contesting`);
+        await send(P.contestCalldata(g.gameId, anchored, step.ply, step.head, step.sig));
+        continue;
+      }
+      if (step.kind === "move") {
+        const pos = D.positionOf(chain);
+        const budget = o.thinkMs || Math.max(30, Math.min(level.timeMs, step.leftMs / 30));
+        const choice = bestMove(pos, { depth: level.depth, timeMs: budget, noise: level.noise, style: o.style || "solid", history }).move;
+        const sig = await g.signOnChainMove(chain.plies + 1, choice);
+        await send(P.moveCalldata(g.gameId, choice, sig), P.moveCalldata(g.gameId, choice));
+        const k = chess.positionKey(chess.tryMove(pos, choice).pos);
+        history.set(k, (history.get(k) || 0) + 1);
+        continue;
+      }
+      if (step.kind === "claimTimeout") {
+        await send(P.claimTimeoutCalldata(g.gameId));
+        continue;
+      }
+      if (step.kind === "finalize") {
+        await send(P.finalizeCalldata(g.gameId));
+        continue;
+      }
+    } catch (e) {
+      // the state moved under us (an opponent's move or a claim landed first): read it again
+      log(`on-chain ${step.kind} refused: ${e.shortMessage || e.message}`);
+    }
+    if (Date.now() > deadline) {
+      save();
+      return { gameId: g.gameId, onChain: true, pending: true, state: chain.state, proofFile, session: g };
+    }
+    await sleep(poll);
+  }
+}
+
 // ---------------------------------------------------------------- CLI
 
 function arg(name, def) {
@@ -276,9 +405,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     signer = new BawSigner(wallet, cfg.chainId);
   }
   const games = Number(arg("games", 1));
-  const { book } = contracts(cfg, new JsonRpcProvider(process.env.RPC_URL || cfg.rpc));
+  const provider = new JsonRpcProvider(process.env.RPC_URL || cfg.rpc);
+  const { book } = contracts(cfg, provider);
   for (let i = 0; i < games; i++) {
     await playGame({
+      provider,
       readGambit: (gid) => book.gambitOf(gid),
       relay: relayUrl,
       config: cfg,
