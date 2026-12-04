@@ -1,14 +1,16 @@
 // Minimal client for the relay: JSON calls and a Server-Sent Events subscription over fetch.
 
 export class RelayClient {
-  constructor(base) {
+  /// `headers` go with every request (the pit's host marks its own agents with one).
+  constructor(base, { headers = {} } = {}) {
     this.base = String(base).replace(/\/$/, "");
+    this.headers = headers;
   }
 
   async call(method, path, body) {
     const r = await fetch(this.base + path, {
       method,
-      headers: body ? { "content-type": "application/json" } : undefined,
+      headers: body ? { ...this.headers, "content-type": "application/json" } : this.headers,
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(20000),
     });
@@ -49,7 +51,7 @@ export class RelayClient {
   subscribe(channel, onMessage, onError) {
     const ctrl = new AbortController();
     const run = async () => {
-      const r = await fetch(`${this.base}/api/events?channel=${encodeURIComponent(channel)}`, { signal: ctrl.signal });
+      const r = await fetch(`${this.base}/api/events?channel=${encodeURIComponent(channel)}`, { headers: this.headers, signal: ctrl.signal });
       if (!r.ok || !r.body) throw new Error(`subscribe ${channel}: HTTP ${r.status}`);
       const dec = new TextDecoder();
       let buf = "";

@@ -1,7 +1,7 @@
 // One agent configuration for the Agent studio and the command line. No platform APIs here:
 // this module runs unchanged in browsers and Node 20+.
 import * as P from "./protocol.js";
-import { keccak256, utf8 } from "./abi.js";
+import { concat, hexToBytes, keccak256, utf8 } from "./abi.js";
 
 export const VERSION = 1;
 
@@ -327,6 +327,14 @@ export function toShareCode(cfg) {
 /// a hosted agent or an opponent can check which config the holder approved.
 export function configHash(cfg) {
   return keccak256(utf8(compactJSON(shareable(cfg))));
+}
+
+/// What a pass for the pit's host records as `config`: the config and a join secret that only the
+/// holder's agent knows. The host plays only that config, and only a join that brings the secret
+/// can start the agent or change where its results go.
+export function hostedPassHash(cfg, secret) {
+  if (!/^0x[0-9a-f]{64}$/i.test(String(secret || ""))) throw new Error("the join secret is 32 bytes of hex");
+  return keccak256(concat(hexToBytes(configHash(cfg)), hexToBytes(keccak256(hexToBytes(secret)))));
 }
 
 /// Read a share code. `keepLocal` (the config already on this machine) keeps its local-only

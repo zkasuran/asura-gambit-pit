@@ -11,25 +11,75 @@
 //   PIT_WEBHOOK_URL                              JSON POST of every event, for anything else
 //   PIT_OPENCLAW_TARGET (+ PIT_OPENCLAW_CHANNEL)  `openclaw message send` to your own chat
 import { spawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const KINDS = ["ntfy", "telegram", "discord", "slack", "webhook", "openclaw"];
+/// What the pit's host sends to: nothing that needs a bot token or a program on its machine.
+export const HOSTED_KINDS = ["ntfy", "discord", "slack", "webhook"];
 
 export const defaultNotifyFile = () => join(process.env.PIT_HOME || join(homedir(), ".asura-pit"), "notify.json");
 
 const local = (u) => /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(u);
-const httpsUrl = (u) => typeof u === "string" && (u.startsWith("https://") || local(u)) && u.length < 2048;
 
-/// Check one channel and return it in a clean shape, or throw with what to fix.
-export function cleanChannel(c) {
+// Addresses a hosted agent never sends to: loopback, private networks, link-local (cloud metadata),
+// carrier NAT, documentation, multicast and reserved ranges. IPv4 rules also cover IPv4-mapped IPv6.
+const PRIVATE = new BlockList();
+for (const [a, n] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4]]) PRIVATE.addSubnet(a, n, "ipv4");
+for (const [a, n] of [["::", 127], ["64:ff9b::", 96], ["100::", 64], ["2001:db8::", 32], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]]) PRIVATE.addSubnet(a, n, "ipv6");
+
+/// True for an IP address on the public internet.
+export function isPublicAddress(address) {
+  const family = isIP(String(address || ""));
+  if (!family) return false;
+  return !PRIVATE.check(address, family === 4 ? "ipv4" : "ipv6");
+}
+
+const hostOf = (u) => new URL(u).hostname.replace(/^\[|\]$/g, "");
+
+/// DNS lookup that refuses an answer with any private address. It runs inside the connection, so
+/// the address that was checked is the one connected to.
+export function publicLookup(hostname, options, callback) {
+  const cb = typeof options === "function" ? options : callback;
+  const opts = typeof options === "function" ? {} : options || {};
+  dnsLookup(hostname, { ...opts, all: true }, (err, addresses) => {
+    if (err) return cb(err);
+    if (!addresses.length || addresses.some((a) => !isPublicAddress(a.address))) {
+      return cb(Object.assign(new Error(`${hostname} resolves to a private address`), { code: "EPRIVATE" }));
+    }
+    if (opts.all) return cb(null, addresses);
+    cb(null, addresses[0].address, addresses[0].family);
+  });
+}
+
+const httpsUrl = (u, hosted) => {
+  if (typeof u !== "string" || u.length >= 2048) return false;
+  if (!hosted) return u.startsWith("https://") || local(u);
+  if (!u.startsWith("https://")) return false;
+  let host;
+  try {
+    host = hostOf(u);
+  } catch {
+    return false;
+  }
+  if (isIP(host)) return isPublicAddress(host);
+  return host.includes(".") && !/(^|\.)(localhost|local|internal|home|lan)$/i.test(host);
+};
+
+/// Check one channel and return it in a clean shape, or throw with what to fix. `hosted` is for
+/// the pit's host: public https endpoints only, and no channel kind that needs a bot token.
+export function cleanChannel(c, { hosted = false } = {}) {
   const kind = String((c && c.kind) || "");
+  if (hosted && !HOSTED_KINDS.includes(kind)) throw new Error(`a hosted agent reports to ${HOSTED_KINDS.join(", ")}`);
   if (kind === "ntfy") {
     const topic = String(c.topic || "");
     if (!/^[A-Za-z0-9_-]{6,64}$/.test(topic)) throw new Error("an ntfy topic is 6 to 64 letters, digits, _ or -. Pick one nobody can guess");
     const server = String(c.server || "https://ntfy.sh").replace(/\/$/, "");
-    if (!httpsUrl(server + "/")) throw new Error("the ntfy server must be an https URL");
+    if (!httpsUrl(server + "/", hosted)) throw new Error(hosted ? "the ntfy server must be a public https URL" : "the ntfy server must be an https URL");
     return { kind, topic, server };
   }
   if (kind === "telegram") {
@@ -41,9 +91,10 @@ export function cleanChannel(c) {
   }
   if (kind === "discord" || kind === "slack" || kind === "webhook") {
     const url = String(c.url || "");
-    if (!httpsUrl(url)) throw new Error(`the ${kind} URL must start with https://`);
-    if (kind === "discord" && !local(url) && !/^https:\/\/(discord|discordapp)\.com\/api\/webhooks\//.test(url)) throw new Error("a Discord webhook URL starts with https://discord.com/api/webhooks/");
-    if (kind === "slack" && !local(url) && !url.startsWith("https://hooks.slack.com/")) throw new Error("a Slack webhook URL starts with https://hooks.slack.com/");
+    if (!httpsUrl(url, hosted)) throw new Error(hosted ? `the ${kind} URL must be a public https URL` : `the ${kind} URL must start with https://`);
+    const own = !hosted && local(url);
+    if (kind === "discord" && !own && !/^https:\/\/(discord|discordapp)\.com\/api\/webhooks\//.test(url)) throw new Error("a Discord webhook URL starts with https://discord.com/api/webhooks/");
+    if (kind === "slack" && !own && !url.startsWith("https://hooks.slack.com/")) throw new Error("a Slack webhook URL starts with https://hooks.slack.com/");
     return { kind, url };
   }
   if (kind === "openclaw") {
@@ -122,10 +173,36 @@ export function describeChannel(c) {
   return `${c.kind} webhook ${tail(c.url)}`;
 }
 
-async function post(url, body, headers = {}) {
-  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body, signal: AbortSignal.timeout(10000) });
+/// POST to a public https endpoint only: the host name must resolve to public addresses, an IP
+/// literal must be public and a redirect counts as a failure (it could point anywhere).
+export function guardedPost(url, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      return reject(new Error("not a URL"));
+    }
+    if (u.protocol !== "https:") return reject(new Error("https only"));
+    const host = hostOf(url);
+    if (isIP(host) && !isPublicAddress(host)) return reject(Object.assign(new Error(`${host} is a private address`), { code: "EPRIVATE" }));
+    const req = httpsRequest(u, { method: "POST", headers: { ...headers, "content-length": Buffer.byteLength(body) }, lookup: publicLookup, timeout: 10000 }, (res) => {
+      res.resume();
+      res.on("end", () => (res.statusCode >= 200 && res.statusCode < 300 ? resolve() : reject(new Error(`HTTP ${res.statusCode}`))));
+    });
+    req.on("timeout", () => req.destroy(new Error("timed out")));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+async function send(url, body, headers, publicOnly) {
+  if (publicOnly) return guardedPost(url, body, headers);
+  const r = await fetch(url, { method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
 }
+
+const post = (url, body, publicOnly) => send(url, body, { "content-type": "application/json" }, publicOnly);
 
 function runOpenclaw(c, text) {
   // no shell: the message is one argument, so no character in it can run anything
@@ -149,24 +226,26 @@ function runOpenclaw(c, text) {
 
 /// Send one event to every channel. Never throws: returns what happened per channel.
 /// msg = { event: "game" | "summary" | "pass" | "test", title, text, url, data }
-export async function notify(channels, msg) {
+/// `publicOnly` (the pit's host) sends to public https endpoints only and never runs a program.
+export async function notify(channels, msg, { publicOnly = false } = {}) {
   const text = msg.url ? `${msg.text}\n${msg.url}` : msg.text;
   return Promise.all(
     channels.map(async (c) => {
       try {
+        if (publicOnly && !HOSTED_KINDS.includes(c.kind)) throw new Error("not sent by a hosted agent");
         if (c.kind === "ntfy") {
-          const h = { Title: msg.title || "Asura Gambit Pit", Tags: "chess_pawn" };
+          // ntfy reads the title from a header: keep it to printable ASCII
+          const h = { Title: String(msg.title || "Asura Gambit Pit").replace(/[^\x20-\x7e]/g, "").slice(0, 200), Tags: "chess_pawn" };
           if (msg.url) h.Click = msg.url;
-          const r = await fetch(`${c.server}/${c.topic}`, { method: "POST", headers: h, body: msg.text, signal: AbortSignal.timeout(10000) });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          await send(`${c.server}/${c.topic}`, msg.text, h, publicOnly);
         } else if (c.kind === "telegram") {
-          await post(`https://api.telegram.org/bot${c.token}/sendMessage`, JSON.stringify({ chat_id: c.chatId, text: `${msg.title ? msg.title + "\n" : ""}${text}`, disable_web_page_preview: true }));
+          await post(`https://api.telegram.org/bot${c.token}/sendMessage`, JSON.stringify({ chat_id: c.chatId, text: `${msg.title ? msg.title + "\n" : ""}${text}`, disable_web_page_preview: true }), publicOnly);
         } else if (c.kind === "discord") {
-          await post(c.url, JSON.stringify({ content: `**${msg.title || "Asura Gambit Pit"}**\n${text}`.slice(0, 1900), allowed_mentions: { parse: [] } }));
+          await post(c.url, JSON.stringify({ content: `**${msg.title || "Asura Gambit Pit"}**\n${text}`.slice(0, 1900), allowed_mentions: { parse: [] } }), publicOnly);
         } else if (c.kind === "slack") {
-          await post(c.url, JSON.stringify({ text: `*${msg.title || "Asura Gambit Pit"}*\n${text}` }));
+          await post(c.url, JSON.stringify({ text: `*${msg.title || "Asura Gambit Pit"}*\n${text}` }), publicOnly);
         } else if (c.kind === "webhook") {
-          await post(c.url, JSON.stringify({ event: msg.event, title: msg.title, text: msg.text, url: msg.url || null, data: msg.data || null }));
+          await post(c.url, JSON.stringify({ event: msg.event, title: msg.title, text: msg.text, url: msg.url || null, data: msg.data || null }), publicOnly);
         } else if (c.kind === "openclaw") {
           await runOpenclaw(c, `${msg.title ? msg.title + ": " : ""}${text}`);
         }

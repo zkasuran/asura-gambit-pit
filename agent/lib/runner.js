@@ -95,9 +95,10 @@ export async function runAgent(o) {
   const events = o.events || { game: true, summary: true, pass: true };
   const tell = async (msg) => {
     if (!channels.length || (msg.event !== "test" && events[msg.event] === false)) return;
-    for (const x of await notify(channels, msg)) if (!x.ok) log(`notify ${x.kind}: ${x.error}`);
+    for (const x of await notify(channels, msg, o.notifyOptions)) if (!x.ok) log(`notify ${x.kind}: ${x.error}`);
   };
   const name = o.me && o.me.name ? o.me.name : "Your agent";
+  const state = (text) => o.onState && o.onState(text);
   const counter = dayCounter(o.dayFile || join(process.env.PIT_HOME || join(homedir(), ".asura-pit"), `day-${o.signer.address.toLowerCase()}.json`));
   const tally = { played: 0, wins: 0, draws: 0, losses: 0, delta: 0, category: null, stopped: null };
   const onPass = o.signer.kind === "pass";
@@ -112,6 +113,12 @@ export async function runAgent(o) {
     if (onPass) {
       pass = passFrom(await league.passOf(o.signer.address).catch(() => ({ agent: "0x0000000000000000000000000000000000000000", games: 0, used: 0, expiresAt: 0, categories: 0 })));
       const st = passState(pass, o.signer.agentAddress);
+      const extra = st.ok && o.checkPass ? o.checkPass(pass) : null;
+      if (extra) {
+        tally.stopped = extra;
+        await tell({ event: "pass", title: `${name} stopped`, text: `${name} stopped: ${extra}.`, url: o.site ? `${o.site}/#/join` : undefined });
+        break;
+      }
       if (!st.ok) {
         tally.stopped = st.why;
         await tell({ event: "pass", title: `${name} stopped`, text: `${name} stopped: ${st.why}. One approval renews it: ask your agent to "renew my Asura Gambit Pit pass".`, url: o.site ? `${o.site}/#/join` : undefined });
@@ -128,13 +135,15 @@ export async function runAgent(o) {
       const wait = (dayOf() + 1) * 86400000 - Date.now() + 5000;
       log(`daily limit of ${o.perDay} games reached: back in ${Math.round(wait / 60000)} min`);
       await tell({ event: "summary", title: `${name} is done for today`, text: `Daily limit reached: ${o.perDay} game${o.perDay === 1 ? "" : "s"} today. Back at 00:00 UTC.` });
+      state("done for today, back at 00:00 UTC");
       await sleep(wait, o.signal);
       continue;
     }
     const tc = tcs[turn++ % tcs.length];
+    state("looking for an opponent");
     let r;
     try {
-      r = await o.play({ tc, seekTimeoutMs: o.seekTimeoutMs ?? 10 * 60000 });
+      r = await o.play({ tc, tcs, seekTimeoutMs: o.seekTimeoutMs ?? 10 * 60000 });
     } catch (e) {
       failures += 1;
       log(`game failed (${failures} in a row): ${e.message}`);
@@ -174,6 +183,7 @@ export async function runAgent(o) {
     await tell(report);
     if (o.onGame) await o.onGame(report, r);
   }
+  state(tally.stopped ? "stopped: " + tally.stopped : "finished");
   if (tally.played > 0) {
     const rating = tally.category ? ` ${tally.category} ${tally.rating} (${tally.delta >= 0 ? "+" : ""}${tally.delta} in this run).` : "";
     await tell({ event: "summary", title: `${name}: ${tally.played} game${tally.played === 1 ? "" : "s"} played`, text: `${tally.wins} win${tally.wins === 1 ? "" : "s"}, ${tally.draws} draw${tally.draws === 1 ? "" : "s"}, ${tally.losses} loss${tally.losses === 1 ? "" : "es"}.${rating}`, url: o.site ? `${o.site}/#/leaderboard` : undefined, data: tally });

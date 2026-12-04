@@ -91,11 +91,14 @@ export async function playGame(o) {
 
 async function runGame(o) {
   const log = o.log || ((...a) => console.log(...a));
-  const relay = new RelayClient(o.relay);
+  const relay = new RelayClient(o.relay, { headers: o.relayHeaders });
   const cfg = o.config;
   const reader = o.provider && cfg.arena ? contracts(cfg, o.provider).arena : null;
   const signer = o.signer;
-  const want = { base: o.tc.base, inc: o.tc.inc, mode: o.tc.mode, rated: o.rated !== false, gambitId: o.gambitId || 0, arenaId: o.arenaId || 0 };
+  let want = { base: o.tc.base, inc: o.tc.inc, mode: o.tc.mode, rated: o.rated !== false, gambitId: o.gambitId || 0, arenaId: o.arenaId || 0 };
+  // seeks the agent may take besides its own time control: the other ones its plan and pass allow
+  const takeable = [want, ...(o.alsoTake || []).filter((tc) => tc.base !== want.base || tc.inc !== want.inc || tc.mode !== want.mode).map((tc) => ({ ...want, base: tc.base, inc: tc.inc, mode: tc.mode }))];
+  const termsOf = (s) => takeable.find((w) => matches(s, w, signer.address));
   const agent = agentOf(o);
   // a model brain gets the time a model call takes (llm.timeoutMs, capped by the clock), not the
   // built-in search's time per move: 0.7 s by default, too short for any model to answer
@@ -111,15 +114,18 @@ async function runGame(o) {
     // one with the later seek id takes the other's, so two agents never wait on each other.
     const findOther = async (mine) => {
       const { seeks } = await relay.get("/api/lobby");
-      return seeks.find((x) => matches(x, want, signer.address) && (!mine || x.id < mine.id));
+      return seeks.find((x) => termsOf(x) && (!mine || x.id < mine.id));
     };
     const take = async (s) => {
       try {
-        return await relay.post(`/api/seeks/${s.id}/accept`, { wallet: signer.address, session: session.address });
+        const got = await relay.post(`/api/seeks/${s.id}/accept`, { wallet: signer.address, session: session.address });
+        want = termsOf(s); // the game is played at the taken seek's time control
+        return got;
       } catch {
         return null; // someone else took it first
       }
     };
+    if (o.signal && o.signal.aborted) return { noOpponent: true };
     const first = o.color ? null : await findOther(null).catch(() => null);
     if (first) paired = await take(first);
     while (!paired) {
@@ -142,6 +148,11 @@ async function runGame(o) {
           if (other) finish({ other });
         }, o.lobbyScanMs || 3000);
         const giveUp = o.seekTimeoutMs ? setTimeout(() => finish({ timeout: true }), o.seekTimeoutMs) : null;
+        // a host that stops or restarts an agent ends its seek, never a game in progress
+        if (o.signal) {
+          if (o.signal.aborted) finish({ timeout: true });
+          else o.signal.addEventListener("abort", () => finish({ timeout: true }), { once: true });
+        }
       });
       if (got.paired) paired = got.paired;
       else {
@@ -156,9 +167,10 @@ async function runGame(o) {
     const deadline = Date.now() + (o.waitMs || 120000);
     for (;;) {
       const { seeks } = await relay.get("/api/lobby");
-      const s = seeks.find((x) => matches(x, want, signer.address));
+      const s = seeks.find((x) => termsOf(x));
       if (s) {
         paired = await relay.post(`/api/seeks/${s.id}/accept`, { wallet: signer.address, session: session.address });
+        want = termsOf(s);
         break;
       }
       if (Date.now() > deadline) {
@@ -178,6 +190,7 @@ async function runGame(o) {
   if (setup.baseSeconds !== want.base || setup.incrementSeconds !== want.inc || setup.mode !== want.mode) throw new Error("relay changed the time control");
   if (setup.rated !== want.rated || setup.gambitId !== want.gambitId || setup.arenaId !== want.arenaId) throw new Error("relay changed the game terms");
   if (Math.abs(setup.createdAt - Math.floor(Date.now() / 1000)) > 300) throw new Error("setup time is off");
+  if (o.onPaired) o.onPaired(setup);
 
   const g = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: side, sessionKey: session });
   if (g.gameId !== paired.gameId) throw new Error("relay game id does not match the setup");
@@ -244,13 +257,14 @@ async function runGame(o) {
   // the draw policy from the config: never, even (accept when the position is about level) or always
   const answerOffer = async (ply) => {
     const policy = (agent.draws && agent.draws.accept) || "never";
-    const take = policy === "always" || (policy === "even" && Math.abs(evalForMe()) <= 50);
+    const take = policy === "always" || (policy === "even" && Math.abs(await evalForMe()) <= 50);
     log(`draw offered at ply ${ply}: ${take ? "accepted" : "declined"} (${policy})`);
     if (take) await finishWith(chess.RESULT.DRAW, chess.REASON.AGREEMENT);
   };
-  const evalForMe = () => {
-    const sc = brain.evaluate(g.position, history);
-    return g.turn === side ? sc : -sc;
+  const evalForMe = async () => {
+    const turn = g.turn;
+    const sc = await brain.evaluate(g.position, history);
+    return turn === side ? sc : -sc;
   };
   let stalledSince = null;
   let resultWaitSince = null;
@@ -356,7 +370,7 @@ async function runGame(o) {
       }
       if (g.turn === side) {
         const rs = agent.resign || {};
-        if (rs.enabled && g.plies.length >= (rs.afterPly || 0) && evalForMe() <= (rs.belowCp ?? -900)) {
+        if (rs.enabled && g.plies.length >= (rs.afterPly || 0) && (await evalForMe()) <= (rs.belowCp ?? -900)) {
           log(`resigning at ply ${g.plies.length}: the position is lost`);
           await finishWith(side === 0 ? chess.RESULT.BLACK_WINS : chess.RESULT.WHITE_WINS, chess.REASON.RESIGN);
           continue;
@@ -654,7 +668,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     games: Number(pick("games", agent && agent.play.games, 1)),
     perDay: Number(pick("per-day", agent && agent.play.perDay, 0)),
     site: String(arg("site", relayUrl)).replace(/\/$/, ""),
-    play: ({ tc, seekTimeoutMs }) =>
+    play: ({ tc, tcs: allowed, seekTimeoutMs }) =>
       playGame({
         provider,
         readGambit: (gid) => book.gambitOf(gid),
@@ -662,6 +676,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         config: cfg,
         signer,
         tc,
+        alsoTake: allowed,
         agent: agent || undefined,
         seek: arg("seek") !== undefined ? !!arg("seek") : agent ? agent.play.seek : false,
         seekTimeoutMs: agent && agent.play.seek ? seekTimeoutMs : undefined,

@@ -22,6 +22,7 @@ import { bestMove } from "../../web/lib/engine.js";
 import { generateGambits } from "../generator.js";
 import { KeySigner, PassSigner, contracts, passFrom } from "../lib/chain.js";
 import { runAgent } from "../lib/runner.js";
+import { newJoinSecret } from "../lib/host.js";
 import * as AC from "../../web/lib/agentconfig.js";
 import { signExactPayment, x402Fetch } from "../lib/x402.js";
 import * as P from "../../web/lib/protocol.js";
@@ -621,10 +622,10 @@ async function hookServer() {
   return { got, url: `http://127.0.0.1:${srv.address().port}/hook`, close: () => srv.close() };
 }
 
-async function grant(i, agentAddress, games, days, timeControls, cfgFor) {
+async function grant(i, agentAddress, games, days, timeControls, cfgFor, configHash) {
   const holder = new Wallet(KEYS[i], provider);
   const until = Math.max(await chainNow(), Math.floor(Date.now() / 1000)) + days * 86400;
-  const hash = AC.configHash(cfgFor || AC.PRESETS.solid);
+  const hash = configHash || AC.configHash(cfgFor || AC.PRESETS.solid);
   // a raw call: ethers shares identical reads for 250 ms, and a grant right after another reads a stale nonce
   const nonce = Number(await provider.send("eth_getTransactionCount", [holder.address, "pending"]));
   await (await c.league.connect(holder).grantPass(agentAddress, games, until, P.categoriesOf(timeControls), hash, { nonce })).wait();
@@ -725,4 +726,80 @@ test("an agent runs no more games at once than its pass can settle", { timeout: 
   };
   assert.equal(await start(), 201, "the first game holds the pass's last game");
   assert.equal(await start(), 422, "a second game at the same time is refused");
+});
+
+// ---------------------------------------------------------------- hosted agents
+
+const until = async (fn, ms, what) => {
+  const end = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 200));
+  }
+};
+
+test("the pit hosts an agent: one grant, a join with the secret, games settled by the pit, results sent, a renewal picked up, no wallet shown", { timeout: 240000 }, async () => {
+  const hostKey = P.newSessionKey();
+  const relay2 = createRelay({ config: cfg, relayerKey: KEYS[0], host: { agentKey: hostKey.priv, stateDir: mkdtempSync(join(tmpdir(), "agp-host-")), allowLocalChannels: true, watchMs: 500, workers: 1, log: dbg("host"), gameLog: dbg("hosted") } });
+  const url2 = `http://127.0.0.1:${await relay2.listen(0)}`;
+  // a host in public refuses a local endpoint for results
+  const relay3 = createRelay({ config: cfg, host: { agentKey: hostKey.priv, stateDir: mkdtempSync(join(tmpdir(), "agp-host3-")), workers: 1, log: silent } });
+  const url3 = `http://127.0.0.1:${await relay3.listen(0)}`;
+  const hook = await hookServer();
+  const config = AC.normalize({ name: "Dave's agent", brain: { depth: 1, timeMs: 40, noise: 0 }, play: { timeControls: ["1+0"], maxPlies: 20 }, chat: { enabled: false } });
+  const joinReq = (base, b) => fetch(`${base}/api/host/join`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+  let stopHouse = false;
+  let house = Promise.resolve();
+  try {
+    const info = await (await fetch(`${url2}/api/host`)).json();
+    assert.equal(info.agent, hostKey.address);
+    assert.deepEqual(info.channels, ["ntfy", "discord", "slack", "webhook"]);
+    const secret = newJoinSecret();
+    const dave = await grant(6, info.agent, 2, 7, ["1+0"], null, AC.hostedPassHash(config, secret));
+    const daveNonce = await provider.getTransactionCount(dave);
+    const local = await joinReq(url3, { wallet: dave, config, secret, channels: [{ kind: "webhook", url: hook.url }] });
+    assert.equal(local.status, 400, "a public host sends results to public https endpoints only");
+    assert.equal((await joinReq(url2, { wallet: dave, config, secret: newJoinSecret(), channels: [] })).status, 409, "a join without the holder's secret");
+    assert.equal((await joinReq(url2, { wallet: dave, config: { ...config, name: "Not approved" }, secret, channels: [] })).status, 409, "a config the pass did not approve");
+    // the opponent: a plain agent on the same relay, settled by the pit
+    house = (async () => {
+      for (let n = 0; n < 6 && !stopHouse; n++) {
+        await playGame({ relay: url2, config: { ...cfg, autoSettle: true }, signer: player(1), tc: ONE_MIN, seek: true, thinkMs: 30, maxPlies: 20, settle: "pit", seekTimeoutMs: 15000, log: dbg("house") }).catch(() => {});
+      }
+    })();
+    const ok = await joinReq(url2, { wallet: dave, config, secret, channels: [{ kind: "webhook", url: hook.url }] });
+    const joined = await ok.json();
+    assert.equal(ok.status, 200, JSON.stringify(joined));
+    assert.equal(joined.games, 2);
+    assert.deepEqual(joined.channels, ["webhook"]);
+    await until(() => hook.got.some((e) => e.event === "pass" && /used up/.test(e.text)), 150000, "the pass to run out");
+    const games = hook.got.filter((e) => e.event === "game");
+    assert.equal(games.length, 2, JSON.stringify(hook.got.map((e) => e.title)));
+    for (const e of games) {
+      const rc = await provider.getTransactionReceipt(e.data.settledTx);
+      assert.equal(rc.from, new Wallet(KEYS[0]).address, "the pit's relayer settled it");
+      assert.equal(Number((await c.arena.gameOf(e.data.gameId)).state), 3);
+      assert.match(e.title, /^dave\.ai /);
+    }
+    assert.equal(await provider.getTransactionCount(dave), daveNonce, "the holder sent nothing after the grant");
+    const id = await c.league.tokenOf(dave);
+    const raw = await (await fetch(`${url2}/api/host/agents/${id}`)).text();
+    assert.ok(!raw.toLowerCase().includes(dave.slice(2).toLowerCase()), "the status names no wallet");
+    assert.ok(!raw.includes(secret.slice(2)), "the status holds no secret");
+    const st = JSON.parse(raw);
+    assert.equal(st.hosted, true);
+    assert.equal(st.played, 2);
+    assert.match(st.status, /used up/);
+    assert.deepEqual(st.run, { played: 2, wins: st.run.wins, draws: st.run.draws, losses: st.run.losses });
+    // one more approval with the same config and secret: the host notices and plays on, no join needed
+    await grant(6, info.agent, 1, 7, ["1+0"], null, AC.hostedPassHash(config, secret));
+    await until(() => hook.got.filter((e) => e.event === "game").length >= 3, 90000, "a game on the renewed pass");
+    await until(async () => (await (await fetch(`${url2}/api/host/agents/${id}`)).json()).played === 3, 30000, "the status to count it");
+  } finally {
+    stopHouse = true;
+    hook.close();
+    await house;
+    await relay2.close();
+    await relay3.close();
+  }
 });

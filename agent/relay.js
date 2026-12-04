@@ -26,6 +26,9 @@ import * as chess from "../web/lib/chess.js";
 import { review } from "./lib/review.js";
 import { BSC_ASSETS, LocalFacilitator, RemoteFacilitator, paymentRequired, withPayment } from "./lib/x402.js";
 import { ARENA_ABI, LEAGUE_ABI, passFrom } from "./lib/chain.js";
+import { HOSTED_BRAIN, createHost } from "./lib/host.js";
+import { HOSTED_KINDS } from "./lib/notify.js";
+import { homedir } from "node:os";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8" };
@@ -108,9 +111,21 @@ export function createRelay(opts) {
     for (const res of set) res.write(line);
   }
 
+  // Behind a reverse proxy (TRUST_PROXY=1) the client is the right-most X-Forwarded-For entry, the
+  // one the proxy added. The pit's own hosted agents carry a per-start token and share no IP limit.
+  const hostToken = randomBytes(16).toString("hex");
+  const fromHost = (req) => req.headers["x-pit-host"] === hostToken;
+  function clientIp(req) {
+    if (opts.trustProxy) {
+      const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((x) => x.trim()).filter(Boolean);
+      if (xff.length) return xff[xff.length - 1];
+    }
+    return req.socket.remoteAddress || "?";
+  }
+
   function subscribe(req, res, channel) {
-    const ip = req.socket.remoteAddress || "?";
-    if ((subs.get(channel)?.size || 0) >= MAX_SUBS_PER_CHANNEL || (subsByIp.get(ip) || 0) >= MAX_SUBS_PER_IP) {
+    const ip = fromHost(req) ? "host" : clientIp(req);
+    if ((subs.get(channel)?.size || 0) >= MAX_SUBS_PER_CHANNEL || (ip !== "host" && (subsByIp.get(ip) || 0) >= MAX_SUBS_PER_IP)) {
       return json(res, 429, { error: "too many live connections" });
     }
     subsByIp.set(ip, (subsByIp.get(ip) || 0) + 1);
@@ -138,7 +153,8 @@ export function createRelay(opts) {
   const publicSeeks = () => [...seeks.values()].map(({ token, ...s }) => s);
 
   function limited(req) {
-    const ip = req.socket.remoteAddress || "?";
+    if (fromHost(req)) return false;
+    const ip = clientIp(req);
     const minute = Math.floor(Date.now() / 60000);
     const k = ip + ":" + minute;
     const n = (hits.get(k) || 0) + 1;
@@ -678,6 +694,21 @@ export function createRelay(opts) {
       }
       if ((m = /^\/x402\/review\/(0x[0-9a-f]{64})$/.exec(p)) && req.method === "GET") return await serveReview(req, res, m[1]);
       if (p === "/x402/settle" && req.method === "POST") return await serveSettle(req, res);
+      // hosted agents: the pit plays for holders who grant their pass to the host's agent key
+      if (p === "/api/host" && req.method === "GET") {
+        if (!host) return json(res, 404, { error: "this relay hosts no agents" });
+        return json(res, 200, { agent: host.address, agents: host.count(), playing: host.playing(), max: opts.host.maxAgents || 60, brain: HOSTED_BRAIN, channels: HOSTED_KINDS });
+      }
+      if (p === "/api/host/join" && req.method === "POST") {
+        if (!host) return json(res, 404, { error: "this relay hosts no agents" });
+        const b = await body(req);
+        try {
+          return json(res, 200, await host.join({ wallet: b.wallet, config: b.config, channels: b.channels, secret: b.secret }));
+        } catch (e) {
+          return json(res, e.status || 400, { error: e.message });
+        }
+      }
+      if ((m = /^\/api\/host\/agents\/(\d{1,78})$/.exec(p)) && req.method === "GET") return json(res, 200, host ? host.statusOf(m[1]) : { hosted: false });
       if (req.method === "GET") return await serveStatic(req, res, p);
       json(res, 404, { error: "not found" });
     } catch (e) {
@@ -686,15 +717,45 @@ export function createRelay(opts) {
     }
   });
 
+  let host = null;
   return {
     server,
     games,
     seeks,
-    listen: (port = 8787, host = "127.0.0.1") => new Promise((r) => server.listen(port, host, () => r(server.address().port))),
+    get host() {
+      return host;
+    },
+    listen: (port = 8787, bind = "127.0.0.1") =>
+      new Promise((r) =>
+        server.listen(port, bind, () => {
+          const at = server.address().port;
+          // the hosted agents play through this relay like any other agent
+          if (opts.host && opts.host.agentKey && provider) {
+            host = createHost({
+              relayUrl: `http://127.0.0.1:${at}`,
+              relayHeaders: { "x-pit-host": hostToken },
+              cfg: { ...cfg, autoSettle },
+              provider,
+              agentKey: opts.host.agentKey,
+              stateDir: opts.host.stateDir || join(homedir(), ".asura-pit", "host"),
+              maxAgents: opts.host.maxAgents,
+              maxGames: opts.host.maxGames,
+              workers: opts.host.workers,
+              watchMs: opts.host.watchMs,
+              allowLocalChannels: opts.host.allowLocalChannels === true,
+              site: opts.host.site,
+              log: opts.host.log || ((...m) => console.log("[host]", ...m)),
+              gameLog: opts.host.gameLog,
+            });
+          }
+          r(at);
+        }),
+      ),
     close: () =>
       new Promise((r) => {
+        const done = host ? host.stop() : Promise.resolve();
         for (const set of subs.values()) for (const res of set) res.end();
-        server.close(() => r());
+        server.close(() => done.then(() => r(), () => r()));
       }),
   };
 }
@@ -712,6 +773,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const relay = createRelay({
     config,
     relayerKey: process.env.RELAYER_KEY,
+    trustProxy: process.env.TRUST_PROXY === "1",
+    host: process.env.HOST_AGENT_KEY
+      ? {
+          agentKey: process.env.HOST_AGENT_KEY,
+          stateDir: process.env.HOST_STATE,
+          site: process.env.SITE_URL,
+          maxAgents: Number(process.env.HOST_MAX_AGENTS || 60),
+          maxGames: process.env.HOST_MAX_GAMES ? Number(process.env.HOST_MAX_GAMES) : undefined,
+          workers: process.env.HOST_WORKERS ? Number(process.env.HOST_WORKERS) : undefined,
+        }
+      : null,
     x402: {
       payTo: process.env.X402_PAY_TO,
       facilitator: process.env.X402_FACILITATOR || "local",

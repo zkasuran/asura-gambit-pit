@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import * as A from "../web/lib/agentconfig.js";
 import * as P from "../web/lib/protocol.js";
-import { KINDS, cleanChannel, defaultNotifyFile, describeChannel, loadChannels, notify, removeChannel, saveChannel } from "./lib/notify.js";
+import { HOSTED_KINDS, KINDS, cleanChannel, defaultNotifyFile, describeChannel, loadChannels, notify, removeChannel, saveChannel } from "./lib/notify.js";
 
 /// A file under the current folder is shown relative to it ("agent.json"), anything else in full.
 const shown = (file) => {
@@ -34,6 +34,11 @@ node agent/agentctl.js pass address                       the agent key's addres
 node agent/agentctl.js pass grant [file] --wallet ADDR --relay URL [--games N] [--days D] [--agent ADDR]
 node agent/agentctl.js pass status --wallet ADDR --relay URL
 node agent/agentctl.js pass end --wallet ADDR --relay URL
+
+Hosted agent: the pit plays for you when your own agent cannot stay online.
+node agent/agentctl.js pass grant [file] --wallet ADDR --relay URL --hosted   grant the pass to the pit's host
+node agent/agentctl.js host join [file] --wallet ADDR --relay URL [--ntfy TOPIC] [--webhook|--discord|--slack URL]
+node agent/agentctl.js host status --wallet ADDR --relay URL
 
 Results to your phone or chat (kept in ~/.asura-pit/notify.json, mode 600, never in agent.json):
 node agent/agentctl.js notify add ntfy TOPIC [--server URL]
@@ -201,6 +206,7 @@ async function main() {
   }
 
   if (command === "pass") return passCommand(parts, args);
+  if (command === "host") return hostCommand(parts, args);
   if (command === "notify") return notifyCommand(parts, args);
 
   if (["show", "validate", "share", "edit", "card"].includes(command) && parts.length > 1) throw usageError(`Usage: ${command} [file]`);
@@ -281,6 +287,21 @@ async function main() {
 
 const pitHome = () => process.env.PIT_HOME || join(homedir(), ".asura-pit");
 const keyFile = () => join(pitHome(), "agent-key.json");
+const hostedFile = () => join(pitHome(), "hosted.json");
+
+/// The join secret for the pit's host, one per wallet, kept on this machine only (mode 600). The
+/// pass records it with the config, so only this agent can start the hosted agent or change it.
+function joinSecret(wallet, { create = false } = {}) {
+  const all = existsSync(hostedFile()) ? JSON.parse(readFileSync(hostedFile(), "utf8")) : {};
+  const k = wallet.toLowerCase();
+  if (!all[k] && create) {
+    all[k] = { secret: P.bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), created: new Date().toISOString() };
+    mkdirSync(pitHome(), { recursive: true, mode: 0o700 });
+    writeFileSync(hostedFile(), JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(hostedFile(), 0o600);
+  }
+  return all[k] ? all[k].secret : null;
+}
 
 function agentAddress() {
   if (!existsSync(keyFile())) throw new Error(`No agent key yet: run "node agentctl.js pass new" first.`);
@@ -337,13 +358,17 @@ async function passCommand(parts, args) {
     const days = Number(option(args, "days", agentCfg.pass.days));
     if (!Number.isInteger(games) || games < 1 || games > 1000) throw usageError("--games needs a whole number from 1 to 1000");
     if (!Number.isInteger(days) || days < 1 || days > 90) throw usageError("--days needs a whole number from 1 to 90");
-    const agent = option(args, "agent") ? address(option(args, "agent"), "--agent") : agentAddress();
+    const hosted = args.includes("--hosted");
+    const host = hosted ? await hostInfo(args) : null;
+    const agent = hosted ? host.agent : option(args, "agent") ? address(option(args, "agent"), "--agent") : agentAddress();
     const categories = P.categoriesOf(agentCfg.play.timeControls);
     const until = Math.floor(Date.now() / 1000) + days * 86400;
-    const hash = A.configHash(agentCfg);
+    const hash = hosted ? A.hostedPassHash(agentCfg, joinSecret(wallet, { create: true })) : A.configHash(agentCfg);
     const kinds = P.categoryNames(categories).join(", ").toLowerCase();
-    console.log(`Grant: your agent ${agent} may play up to ${games} ${agentCfg.play.rated ? "rated" : "casual"} game${games === 1 ? "" : "s"} (${agentCfg.play.timeControls.join(", ")}, so ${kinds}) until ${day(until)}, without asking you each time.`);
+    const who = hosted ? `the pit's host (agent key ${agent})` : `your agent ${agent}`;
+    console.log(`Grant: ${who} may play up to ${games} ${agentCfg.play.rated ? "rated" : "casual"} game${games === 1 ? "" : "s"} (${agentCfg.play.timeControls.join(", ")}, so ${kinds}) until ${day(until)}, without asking you each time.`);
     console.log(`It moves no funds and needs no token approval. The pit settles every game for free. You can end it at any time.`);
+    if (hosted) console.log(`The host plays this config with the built-in search (depth ${Math.min(agentCfg.brain.depth, host.brain.depth)}, up to ${(Math.min(agentCfg.brain.timeMs, host.brain.timeMs) / 1000).toFixed(1)} s a move). After the grant, run: node agentctl.js host join --wallet ${wallet} --relay ${option(args, "relay")}`);
     console.log(`Config ${hash} (${agentCfg.name}: ${A.describe(agentCfg)})`);
     console.log(P.bawContractCallCommand(cfg.chainId, wallet, cfg.league, P.grantPassCalldata(agent, games, until, categories, hash)));
     return;
@@ -359,8 +384,12 @@ async function passCommand(parts, args) {
     const state = p.games === 0 ? "used up" : now > p.expiresAt ? `ended ${day(p.expiresAt)}` : `active until ${day(p.expiresAt)}`;
     console.log(`Agent pass: ${state}. ${p.games} game${p.games === 1 ? "" : "s"} left, ${p.used} played. Time categories: ${P.categoryNames(p.categories).join(", ")}.`);
     console.log(`Agent key ${p.agent}${mine ? " (this machine's key)" : ""}. Config ${p.config}.`);
-    const local = existsSync(resolve("agent.json")) ? A.configHash(readConfig(resolve("agent.json"))) : null;
-    if (local) console.log(local === p.config ? "agent.json matches the approved config." : "agent.json differs from the approved config: a hosted agent plays the approved one. Grant again to change it.");
+    if (existsSync(resolve("agent.json"))) {
+      const local = readConfig(resolve("agent.json"));
+      const secret = joinSecret(wallet);
+      const same = [A.configHash(local), secret ? A.hostedPassHash(local, secret) : null].some((h) => h && h.toLowerCase() === String(p.config).toLowerCase());
+      console.log(same ? "agent.json matches the approved config." : "agent.json differs from the approved config. Grant again to change it.");
+    }
     return;
   }
   if (sub === "end") {
@@ -369,6 +398,61 @@ async function passCommand(parts, args) {
     return;
   }
   throw usageError("Usage: pass new | address | grant | status | end");
+}
+
+// ---------------------------------------------------------------- hosted agents
+
+async function relayCall(args, method, path, body) {
+  const relay = option(args, "relay");
+  if (!relay || relay === true) throw usageError("--relay URL is needed");
+  const r = await fetch(new URL(path, String(relay)), { method, headers: body ? { "content-type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `the relay answered HTTP ${r.status}`);
+  return j;
+}
+
+const hostInfo = (args) => relayCall(args, "GET", "/api/host");
+
+async function tokenOf(cfg, wallet) {
+  const { decode, encodeCall } = await import("../web/lib/abi.js");
+  const body = { jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to: cfg.league, data: encodeCall("tokenOf(address)", [wallet]) }, "latest"] };
+  const r = await fetch(cfg.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+  const j = await r.json();
+  return String(decode(["uint256"], j.result)[0]);
+}
+
+async function hostCommand(parts, args) {
+  const sub = parts[0];
+  if (sub === "info") {
+    const h = await hostInfo(args);
+    console.log(`The pit's host plays as agent key ${h.agent} (${h.agents} agents hosted now). Grant your pass to it with: pass grant --hosted`);
+    return;
+  }
+  const wallet = address(option(args, "wallet"), "--wallet");
+  if (sub === "join") {
+    const file = parts[1] ? resolve(parts[1]) : resolve("agent.json");
+    const cfg = check(readConfig(file));
+    const secret = joinSecret(wallet);
+    if (!secret) throw new Error(`No join secret for ${wallet} on this machine: grant the pass with "pass grant --hosted" first.`);
+    // results: the flags, else the channels this machine already has that a host can send to
+    let channels = [];
+    if (option(args, "ntfy") && option(args, "ntfy") !== true) channels.push({ kind: "ntfy", topic: String(option(args, "ntfy")) });
+    for (const kind of ["webhook", "discord", "slack"]) if (option(args, kind) && option(args, kind) !== true) channels.push({ kind, url: String(option(args, kind)) });
+    if (!channels.length) channels = loadChannels().filter((c) => HOSTED_KINDS.includes(c.kind));
+    const r = await relayCall(args, "POST", "/api/host/join", { wallet, config: A.shareable(cfg), channels, secret });
+    console.log(`Hosted: the pit now plays as your agent (${r.games} game${r.games === 1 ? "" : "s"} left on the pass, until ${day(r.until)}).`);
+    console.log(`It plays the built-in search at depth ${r.brain.depth}, up to ${(r.brain.timeMs / 1000).toFixed(1)} s a move. Results go to: ${r.channels.length ? r.channels.join(", ") : "nowhere yet (add --ntfy TOPIC)"}.`);
+    return;
+  }
+  if (sub === "status") {
+    const cfg = await relayConfig(args);
+    const id = await tokenOf(cfg, wallet);
+    const st = await relayCall(args, "GET", `/api/host/agents/${id}`);
+    if (!st.hosted) console.log("The pit does not host this agent.");
+    else console.log(`Hosted since ${new Date(st.since).toISOString().slice(0, 16)} UTC: ${st.status}, ${st.played} game${st.played === 1 ? "" : "s"} played${st.last ? `. Last: ${st.last.text}` : ""}.`);
+    return;
+  }
+  throw usageError("Usage: host info | join | status");
 }
 
 // ---------------------------------------------------------------- results to the human
