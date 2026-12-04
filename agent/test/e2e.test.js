@@ -182,28 +182,31 @@ test("two agents play a rated bullet game and settle the whole proof in one tran
   assert.equal((await usd.balanceOf(new Wallet(KEYS[4]).address)) - before, 10n ** 16n, "merchant received 0.01");
 });
 
-test("a stalling opponent loses on the on-chain clock", async () => {
+test("a stalling opponent loses on the on-chain clock: the agent anchors, claims the timeout and finalizes", async () => {
   const fast = { base: 15, inc: 0, mode: 0, label: "15s" };
-  const [a, b] = await Promise.all([
-    playGame({ relay: relayUrl, config: cfg, signer: player(1), tc: fast, seek: true, color: "white", level: 1, thinkMs: 10, stallGraceMs: 300, settle: "direct", log: silent }),
-    playGame({ relay: relayUrl, config: cfg, signer: player(2), tc: fast, seek: false, level: 1, thinkMs: 10, disconnectAfterPly: 3, log: silent }),
-  ]);
-  assert.ok(b.disconnected && a.stalled, "black walked away, white noticed");
-  // white puts the game on-chain: the chain replays it and starts black's clock
-  const white = player(1);
-  await white.send(cfg.arena, a.session.anchorCalldata());
-  let g = await c.arena.gameOf(a.gameId);
-  assert.equal(Number(g.state), 1, "anchored");
-  await warp(Math.ceil(Number(g.clockBlack) / 1000) + 1);
-  await white.send(cfg.arena, P.claimTimeoutCalldata(a.gameId));
-  g = await c.arena.gameOf(a.gameId);
-  assert.equal(Number(g.state), 2, "pending until the contest window closes");
+  const dir = mkdtempSync(join(tmpdir(), "pit-"));
+  const aP = playGame({ relay: relayUrl, config: cfg, signer: player(1), tc: fast, seek: true, color: "white", level: 1, thinkMs: 10, stallGraceMs: 300, chainCheckMs: 300, chainPollMs: 150, settle: "direct", proofsDir: dir, log: silent });
+  const b = await playGame({ relay: relayUrl, config: cfg, signer: player(2), tc: fast, seek: false, level: 1, thinkMs: 10, disconnectAfterPly: 3, log: silent });
+  assert.ok(b.disconnected, "black walked away");
+  // white's agent waits out black's clock and the grace, then anchors from its wallet
+  const anchored = await waitFor(async () => {
+    const g = await c.arena.gameOf(b.gameId);
+    return Number(g.state) === 1 ? g : null;
+  }, "the agent's anchor", 1200);
+  assert.ok(Number(anchored.clockBlack) >= P.ANCHOR_GRACE_MS, "black starts with the grace on-chain");
+  await warp(Math.ceil(Number(anchored.clockBlack) / 1000) + 2);
+  await waitFor(async () => Number((await c.arena.gameOf(b.gameId)).state) === 2, "the agent's timeout claim");
   await warp(31 * 60);
-  await white.send(cfg.arena, P.finalizeCalldata(a.gameId));
-  g = await c.arena.gameOf(a.gameId);
+  const a = await aP;
+  assert.ok(a.onChain, "white followed the game on-chain");
+  const g = await c.arena.gameOf(b.gameId);
   assert.equal(Number(g.state), 3);
   assert.equal(Number(g.result), chess.RESULT.WHITE_WINS);
   assert.equal(Number(g.reason), chess.REASON.TIMEOUT);
+  // the proof file holds the game, never the session key
+  const proof = JSON.parse(readFileSync(a.proofFile, "utf8"));
+  assert.equal(proof.gameId, b.gameId);
+  assert.equal(proof.sessionKey, undefined, "no session key on disk");
 });
 
 test("a generator agent publishes a gambit, then a thematic game is settled through the paid relay", async () => {
@@ -399,4 +402,104 @@ test("the dispute relay sends one call per game at a time: repeats are re-checke
   assert.deepEqual(statuses, [200, 422, 422], "the repeats were checked against the new state");
   assert.equal(await nonce(), before + 1, "one transaction for three requests");
   assert.equal(Number((await c.arena.gameOf(gid)).state), 2, "the claim landed once");
+});
+
+// ---------------------------------------------------------------- paid services and relay hygiene
+
+const b64json = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+
+/// A finished rated game between carol (white) and dave (black): black resigned after 1. e4 e5.
+async function resignedGame() {
+  const carol = player(5);
+  const dave = player(6);
+  const [ws, bs] = [P.newSessionKey(), P.newSessionKey()];
+  const setup = {
+    white: carol.address, black: dave.address, whiteSession: ws.address, blackSession: bs.address,
+    baseSeconds: 60, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0,
+    createdAt: await chainNow(), nonce: P.randomNonce(),
+  };
+  const W = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 0, sessionKey: ws });
+  const B = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 1, sessionKey: bs });
+  const sw = await carol.signSetup(setup, cfg.chainId, cfg.arena);
+  const sb = await dave.signSetup(setup, cfg.chainId, cfg.arena);
+  for (const g of [W, B]) {
+    g.addSetupSignature(0, sw);
+    g.addSetupSignature(1, sb);
+  }
+  let t = 1000;
+  for (const uci of ["e2e4", "e7e5"]) {
+    const mover = W.turn === 0 ? W : B;
+    const other = mover === W ? B : W;
+    mover.start(t);
+    other.start(t);
+    t += 300;
+    const msg = await mover.makeMove(chess.fromUCI(mover.position, uci), t);
+    other.receiveMove(msg, t + 10);
+  }
+  W.receiveResult(await B.signResult(chess.RESULT.WHITE_WINS, chess.REASON.RESIGN), 1);
+  assert.ok(W.settleable);
+  return { W, B, setup };
+}
+
+test("one x402 authorization buys one review: a concurrent copy gets a 402", async () => {
+  const gid = [...relay.games.keys()][0];
+  const url = `${relayUrl}/x402/review/${gid}`;
+  const first = await fetch(url);
+  assert.equal(first.status, 402);
+  const pr = JSON.parse(Buffer.from(first.headers.get("payment-required"), "base64").toString());
+  const payload = await signExactPayment(new Wallet(KEYS[2]), pr, undefined, await chainNow());
+  const merchant = new Wallet(KEYS[4]).address;
+  const before = await usd.balanceOf(merchant);
+  const headers = { "PAYMENT-SIGNATURE": b64json(payload) };
+  const statuses = (await Promise.all([fetch(url, { headers }), fetch(url, { headers })])).map((r) => r.status).sort();
+  assert.deepEqual(statuses, [200, 402], "the copy is refused");
+  assert.equal((await usd.balanceOf(merchant)) - before, 10n ** 16n, "paid once");
+  const again = await fetch(url, { headers });
+  assert.equal(again.status, 402, "a spent authorization buys nothing more");
+});
+
+test("two paid settlements of one game: one settles, the other payer is refunded", async () => {
+  const { W } = await resignedGame();
+  const calldata = W.settleCalldata();
+  const url = `${relayUrl}/x402/settle`;
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata }) };
+  const payers = [new Wallet(KEYS[1]), new Wallet(KEYS[2])];
+  const before = await Promise.all(payers.map((p) => usd.balanceOf(p.address)));
+  const results = await Promise.all(payers.map((p) => x402Fetch(url, init, async (pr) => signExactPayment(p, pr, undefined, await chainNow()))));
+  const statuses = results.map((r) => r.response.status).sort();
+  assert.deepEqual(statuses, [200, 409], "one settlement, one refusal");
+  const refused = results.find((r) => r.response.status === 409);
+  const body = await refused.response.json();
+  assert.match(body.error, /refunded/);
+  assert.ok(body.refund, "refund transaction");
+  const after = await Promise.all(payers.map((p) => usd.balanceOf(p.address)));
+  const spent = before.map((b, i) => b - after[i]).sort();
+  assert.deepEqual(spent, [0n, 2n * 10n ** 16n], "the refused payer got the payment back");
+  assert.equal(Number((await c.arena.gameOf(W.gameId)).state), 3, "settled once");
+});
+
+test("the relay refuses unsigned or forged offers and lobby seeks carry no name", async () => {
+  const { W, setup } = await resignedGame();
+  await fetch(`${relayUrl}/api/games`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ setup }) });
+  const post = (m) => fetch(`${relayUrl}/api/games/${W.gameId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(m) });
+  assert.equal((await post({ type: "offer", what: "draw", side: 0 })).status, 400, "unsigned offer refused");
+  const offer = await W.signOffer("draw");
+  assert.equal((await post({ ...offer, side: 1 })).status, 400, "an offer signed by the other side refused");
+  assert.equal((await post({ ...offer, ply: 0 })).status, 400, "a signature for another ply refused");
+  assert.equal((await post(offer)).status, 400, "an offer for a ply the relay has not reached refused");
+  // the same player's session key, at the position the relay holds (no moves yet): accepted
+  const atStart = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 0, sessionKey: W.sessionKey });
+  assert.equal((await post(await atStart.signOffer("draw"))).status, 201, "a genuine offer is relayed");
+  const seek = await fetch(`${relayUrl}/api/seeks`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: setup.white, session: setup.whiteSession, base: 60, inc: 0, mode: 0, handle: "carol" }) });
+  assert.equal(seek.status, 201);
+  const { seeks } = await (await fetch(`${relayUrl}/api/lobby`)).json();
+  assert.ok(seeks.length && seeks.every((x) => !("handle" in x)), "no handle next to a wallet in the lobby");
+});
+
+test("arena views return Agent ID token ids and no wallets", async () => {
+  const [id] = await c.arena.recent(0, 1);
+  const g = await c.arena.gameOf(id);
+  assert.ok(g.whiteId > 0n && g.blackId > 0n);
+  const fields = Object.keys(g.toObject());
+  assert.ok(!fields.some((f) => /^(white|black)(Session)?$/.test(f)), "no address fields: " + fields.join(","));
 });

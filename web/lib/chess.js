@@ -498,20 +498,36 @@ export function material(pos) {
   return { white, black };
 }
 
+/// ChessEngine.bestReplyBalance: the material balance (side to move minus the other side) after
+/// the best immediate reply of the side to move, or -Infinity with no legal move.
+export function bestReplyBalance(pos) {
+  let best = -Infinity;
+  for (const mv of legalMoves(pos)) {
+    const m = material(tryMove(pos, mv).pos);
+    const bal = pos.side === 0 ? m.white - m.black : m.black - m.white;
+    if (bal > best) best = bal;
+  }
+  return best;
+}
+
 // Result and reason codes, identical to PitArena.sol.
 export const RESULT = { WHITE_WINS: 1, BLACK_WINS: 2, DRAW: 3, ABORTED: 4 };
 export const REASON = {
   CHECKMATE: 1, RESIGN: 2, TIMEOUT: 3, STALEMATE: 4, INSUFFICIENT: 5, FIFTY_MOVES: 6, THREEFOLD: 7,
   AGREEMENT: 8, FIVEFOLD: 9, SEVENTYFIVE_MOVES: 10, TIMEOUT_VS_INSUFFICIENT: 11, FORFEIT: 12, ABANDONED: 13,
+  MOVE_LIMIT: 14,
 };
 export const REASON_TEXT = {
   1: "checkmate", 2: "resignation", 3: "time", 4: "stalemate", 5: "insufficient material", 6: "fifty-move rule",
   7: "threefold repetition", 8: "agreement", 9: "fivefold repetition", 10: "seventy-five move rule",
-  11: "time vs insufficient material", 12: "forfeit", 13: "abandoned",
+  11: "time vs insufficient material", 12: "forfeit", 13: "abandoned", 14: "move limit",
 };
+/// PitArena.MAX_PLIES: a game that reaches it is a draw.
+export const MAX_PLIES = 1200;
 
 /// Replay moves from a start position with the contract's rules. Throws on an illegal move or
-/// on a move after an automatic end (seventy-five moves, insufficient material).
+/// on a move after an automatic end (seventy-five moves, insufficient material after a capture or
+/// a promotion).
 export function replay(moves, start = startPosition()) {
   let pos = start;
   const keys = [positionKey(pos)];
@@ -522,7 +538,7 @@ export function replay(moves, start = startPosition()) {
     if (!r) throw Object.assign(new Error(`illegal move at ply ${i}`), { ply: i, code: "IllegalMove" });
     pos = r.pos;
     if (pos.halfmove === 0) lastZero = i + 1;
-    if (r.capture && i + 1 < moves.length) {
+    if ((r.capture || promoOf(moves[i])) && i + 1 < moves.length) {
       const ins = insufficient(pos);
       if (ins.white && ins.black) throw Object.assign(new Error(`game already over at ply ${i + 1}`), { ply: i + 1, code: "GameAlreadyOver" });
     }
@@ -543,6 +559,7 @@ export function judge(outcome, claimDraw = false) {
   if (outcome.insufficientWhite && outcome.insufficientBlack) return { result: RESULT.DRAW, reason: REASON.INSUFFICIENT };
   if (outcome.repetitions >= 5) return { result: RESULT.DRAW, reason: REASON.FIVEFOLD };
   if (outcome.pos.halfmove >= 150) return { result: RESULT.DRAW, reason: REASON.SEVENTYFIVE_MOVES };
+  if (outcome.plies >= MAX_PLIES) return { result: RESULT.DRAW, reason: REASON.MOVE_LIMIT };
   if (claimDraw) {
     if (outcome.repetitions >= 3) return { result: RESULT.DRAW, reason: REASON.THREEFOLD };
     if (outcome.pos.halfmove >= 100) return { result: RESULT.DRAW, reason: REASON.FIFTY_MOVES };

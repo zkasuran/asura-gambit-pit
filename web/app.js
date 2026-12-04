@@ -466,7 +466,8 @@ class LobbyGame {
     this.daily = !session.live;
     this.over = null;
     this.sentResult = false;
-    this.drawOffered = false;
+    this.drawOffered = false; // the opponent offered a draw at the current ply
+    this.myDrawOfferPly = null; // the ply at which we offered a draw
     this.handles = ["White", "Black"];
     this.lastProgress = Date.now();
     this.lastChainCheck = 0;
@@ -530,8 +531,17 @@ class LobbyGame {
       else if (m.type === "move" && Number(m.ply) === s.plies.length + 1 && s.turn !== this.me) {
         s.receiveMove(m);
         this.lastProgress = Date.now();
-      } else if (m.type === "result" && m.side !== this.me) s.receiveResult(m, m.side);
-      else if (m.type === "offer" && m.side !== this.me && m.what === "draw") {
+        this.drawOffered = false; // an offer lapses with the next move
+        this.myDrawOfferPly = null;
+      } else if (m.type === "result" && m.side !== this.me) {
+        s.receiveResult(m, m.side);
+        // the opponent accepted our draw offer at this position: countersign at once, so the game
+        // settles now and no draw signature is left open for later
+        const r = s.result;
+        if (r && r.result === chess.RESULT.DRAW && r.reason === chess.REASON.AGREEMENT && this.myDrawOfferPly === s.plies.length && !this.sentResult) {
+          this.sendResult(chess.RESULT.DRAW, chess.REASON.AGREEMENT).then(() => this.afterChange()).catch(showError);
+        }
+      } else if (m.type === "offer" && m.side !== this.me && m.what === "draw" && s.offerIsGenuine(m)) {
         this.drawOffered = true;
         setBanner("Your opponent offers a draw. Press Offer draw to accept.");
       }
@@ -586,6 +596,8 @@ class LobbyGame {
   async move(mv) {
     if (this.chain) return this.chainMove(mv);
     this.lastProgress = Date.now();
+    this.drawOffered = false;
+    this.myDrawOfferPly = null;
     const msg = await this.session.makeMove(mv);
     this.refresh();
     await this.post(msg);
@@ -633,7 +645,9 @@ class LobbyGame {
       await this.sendResult(chess.RESULT.DRAW, chess.REASON.AGREEMENT);
       return this.afterChange();
     }
-    await this.post({ type: "offer", what: "draw", side: this.me });
+    // the offer is signed by this tab's session key, so nobody can make one in your name
+    await this.post(await this.session.signOffer("draw"));
+    this.myDrawOfferPly = this.session.plies.length;
     setBanner("Draw offered.");
   }
 

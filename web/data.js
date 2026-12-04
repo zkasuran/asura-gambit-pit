@@ -35,8 +35,9 @@ async function call(to, signature, args, returns) {
 }
 
 const STANDING = "tuple(uint16,uint16,uint32,uint32,uint32,uint32)";
+// PitArena.Game: no wallet next to an Agent ID, only the token ids
 const GAME =
-  "tuple(uint8,uint8,uint8,uint8,uint8,bool,bool,uint8,uint16,uint16,uint32,uint32,uint32,uint64,uint64,uint64,uint64,uint64,uint64,uint32,uint32,int16,int16,uint256,uint256,address,address,address,address,bytes32,bytes32,uint256,uint256)";
+  "tuple(uint8,uint8,uint8,uint8,uint8,bool,bool,uint8,uint16,uint16,uint32,uint32,uint32,uint64,uint64,uint64,uint64,uint64,uint64,uint32,uint32,int16,int16,uint256,uint256,bytes32,bytes32,uint256,uint256)";
 const GAMBIT = "tuple(uint256,uint64,uint8,uint8,uint8,uint32,uint32,uint32,uint32,uint32,string,bytes)";
 
 const standing = (s) => ({ rating: Number(s[0]), peak: Number(s[1]), games: Number(s[2]), wins: Number(s[3]), draws: Number(s[4]), losses: Number(s[5]) });
@@ -124,7 +125,8 @@ export async function movesPlayed(gameId, fromBlock, toBlock) {
 }
 
 export async function recentGames(limit = 20) {
-  const [ids, list] = await call(CFG.arena, "recent(uint256,uint256)", [0, limit], ["bytes32[]", `${GAME}[]`]);
+  const [ids] = await call(CFG.arena, "recent(uint256,uint256)", [0, limit], ["bytes32[]"]);
+  const list = await Promise.all(ids.map((id) => gameRaw(id)));
   return ids.map((id, i) => {
     const g = list[i];
     return {

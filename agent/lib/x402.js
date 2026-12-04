@@ -174,9 +174,30 @@ export class RemoteFacilitator {
 
 // ---------------------------------------------------------------- merchant flow
 
-/// Gate a request behind an x402 payment. `work()` produces the resource. Ordering follows the
-/// spec's default flow (verify, run, settle) unless settleFirst is set (for side effects that cost
-/// the merchant, such as relaying a transaction).
+const inFlight = new Map(); // payer:nonce -> expiry (ms): one authorization buys one service
+
+/// The authorization nonce a payment payload spends, as `payer:nonce`, or null.
+function authorizationKey(payload) {
+  const au = payload && payload.payload && payload.payload.authorization;
+  if (!au || !au.from || !au.nonce) return null;
+  return `${String(au.from).toLowerCase()}:${String(au.nonce).toLowerCase()}`;
+}
+
+/// Settle through the facilitator and turn any failure (a revert, a timeout) into a result.
+async function settleSafely(facilitator, payload, chosen) {
+  try {
+    const s = await facilitator.settle(payload, chosen);
+    return s && s.success ? s : { success: false, errorReason: (s && s.errorReason) || "unknown" };
+  } catch (e) {
+    return { success: false, errorReason: String(e.shortMessage || e.message || e).slice(0, 200) };
+  }
+}
+
+/// Gate a request behind an x402 payment. `work(payer, settlement, requirement)` produces the resource.
+/// Ordering follows the spec's default flow (verify, run, settle) unless settleFirst is set (for
+/// side effects that cost the merchant, such as relaying a transaction). An authorization is held
+/// for one request at a time and spent by it, so it never buys a second service: a concurrent or
+/// repeated request with the same authorization gets a 402.
 export async function withPayment(req, res, { pr, facilitator, settleFirst = false, precheck, work }) {
   if (precheck) {
     try {
@@ -196,30 +217,49 @@ export async function withPayment(req, res, { pr, facilitator, settleFirst = fal
   }
   const chosen = matchRequirement(pr, payload);
   if (!chosen) return sendPaymentRequired(res, { ...pr, error: "the accepted requirement does not match this resource" });
-  const v = await facilitator.verify(payload, chosen);
-  if (!v || !v.isValid) return sendPaymentRequired(res, { ...pr, error: `payment invalid: ${(v && v.invalidReason) || "unknown"}` });
-  let settlement = null;
-  if (settleFirst) {
-    settlement = await facilitator.settle(payload, chosen);
-    if (!settlement || !settlement.success) return sendPaymentRequired(res, { ...pr, error: `settlement failed: ${(settlement && settlement.errorReason) || "unknown"}` });
-  }
-  let out;
+  const key = authorizationKey(payload);
+  if (!key) return sendPaymentRequired(res, { ...pr, error: "payment invalid: no authorization" });
+  const now = Date.now();
+  for (const [k, until] of inFlight) if (until < now) inFlight.delete(k);
+  if (inFlight.has(key)) return sendPaymentRequired(res, { ...pr, error: "this authorization is already in use" });
+  inFlight.set(key, now + 15 * 60 * 1000);
+  let spent = false;
   try {
-    out = await work(v.payer);
-  } catch (e) {
-    res.writeHead(e.status || 400, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ error: String(e.message || e), paid: !!settlement }));
+    let v;
+    try {
+      v = await facilitator.verify(payload, chosen);
+    } catch (e) {
+      v = { isValid: false, invalidReason: String(e.message || e).slice(0, 200) };
+    }
+    if (!v || !v.isValid) return sendPaymentRequired(res, { ...pr, error: `payment invalid: ${(v && v.invalidReason) || "unknown"}` });
+    let settlement = null;
+    if (settleFirst) {
+      settlement = await settleSafely(facilitator, payload, chosen);
+      if (!settlement.success) return sendPaymentRequired(res, { ...pr, error: `settlement failed: ${settlement.errorReason}` });
+      spent = true;
+    }
+    let out;
+    try {
+      out = await work(v.payer, settlement, chosen);
+    } catch (e) {
+      res.writeHead(e.status || 400, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: String(e.message || e), paid: !!settlement, ...(e.refund ? { refund: e.refund } : {}) }));
+    }
+    if (!settleFirst) {
+      settlement = await settleSafely(facilitator, payload, chosen);
+      if (!settlement.success) return sendPaymentRequired(res, { ...pr, error: `settlement failed: ${settlement.errorReason}` });
+      spent = true;
+    }
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "PAYMENT-RESPONSE": b64(settlement),
+      "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+    });
+    res.end(JSON.stringify(out));
+  } finally {
+    // a spent authorization stays held until it expires; an unspent one can be presented again
+    if (!spent) inFlight.delete(key);
   }
-  if (!settleFirst) {
-    settlement = await facilitator.settle(payload, chosen);
-    if (!settlement || !settlement.success) return sendPaymentRequired(res, { ...pr, error: `settlement failed: ${(settlement && settlement.errorReason) || "unknown"}` });
-  }
-  res.writeHead(200, {
-    "content-type": "application/json",
-    "PAYMENT-RESPONSE": b64(settlement),
-    "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
-  });
-  res.end(JSON.stringify(out));
 }
 
 // ---------------------------------------------------------------- client

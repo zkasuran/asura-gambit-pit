@@ -104,8 +104,8 @@ test("the anchored transcript comes from the local proof when the heads agree", 
 });
 
 test("gameFromChain reads PitArena.gameOf by field position", () => {
-  const raw = new Array(33).fill(0n);
-  raw[0] = 1n; raw[4] = 2n; raw[5] = true; raw[8] = 7n; raw[9] = 6n; raw[19] = 59000n; raw[29] = "0xAB"; raw[32] = 1n;
+  const raw = new Array(29).fill(0n);
+  raw[0] = 1n; raw[4] = 2n; raw[5] = true; raw[8] = 7n; raw[9] = 6n; raw[19] = 59000n; raw[25] = "0xAB"; raw[28] = 1n;
   const g = D.gameFromChain(raw);
   assert.equal(g.state, 1);
   assert.equal(g.anchorer, 2);

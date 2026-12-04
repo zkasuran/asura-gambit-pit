@@ -185,6 +185,20 @@ export function recoverAddress(digestHex, sigHex) {
 
 export const sameAddress = (a, b) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
+const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+/// The low-s form of a 65-byte signature (r, n - s, flipped v). It recovers the same address and
+/// is the only form PitArena accepts, so every stored signature goes through here.
+export function lowS(sigHex) {
+  const h = String(sigHex).replace(/^0x/, "");
+  if (h.length !== 130) return "0x" + h;
+  const s = BigInt("0x" + h.slice(64, 128));
+  if (s <= SECP_N / 2n) return "0x" + h;
+  const v = parseInt(h.slice(128, 130), 16);
+  const nv = v === 27 || v === 28 ? 55 - v : v ^ 1;
+  return "0x" + h.slice(0, 64) + (SECP_N - s).toString(16).padStart(64, "0") + nv.toString(16).padStart(2, "0");
+}
+
 /// Turn an Agentic Wallet signature (`signature` hex plus `signatureRecovery`) into the 65-byte
 /// r ++ s ++ v form the contract verifies, checking that it recovers to the wallet.
 export function walletSignature(signature, recovery, digestHex, wallet) {
@@ -198,8 +212,17 @@ export function walletSignature(signature, recovery, digestHex, wallet) {
     if (rec === 27 || rec === 28) candidates.push("0x" + rs + rec.toString(16));
     candidates.push("0x" + rs + "1b", "0x" + rs + "1c");
   }
-  for (const c of candidates) if (sameAddress(recoverAddress(digestHex, c), wallet)) return c;
+  for (const c of candidates) if (sameAddress(recoverAddress(digestHex, c), wallet)) return lowS(c);
   throw new Error("signature does not recover to the wallet " + wallet);
+}
+
+// ---------------------------------------------------------------- offers
+
+/// Digest a session key signs to make an offer (draw, abort, rematch, decline) at a ply, so the
+/// relay and the other player can tell a real offer from a forged one. Not an EIP-712 struct: it
+/// is the keccak256 of a tagged string, so it cannot collide with a move, a result or a setup.
+export function offerDigest(gameId, ply, what) {
+  return keccak256(utf8(`Asura Gambit Pit offer|${String(gameId).toLowerCase()}|${Number(ply)}|${what}`));
 }
 
 // ---------------------------------------------------------------- calldata

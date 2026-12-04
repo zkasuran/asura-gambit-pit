@@ -75,7 +75,7 @@ async function runGame(o) {
   // 1. find an opponent
   let paired;
   if (o.seek) {
-    const { seek } = await relay.post("/api/seeks", { wallet: signer.address, session: session.address, ...want, color: o.color || "random", handle: o.handle });
+    const { seek } = await relay.post("/api/seeks", { wallet: signer.address, session: session.address, ...want, color: o.color || "random" });
     log(`seeking ${o.tc.label || o.tc.base + "+" + o.tc.inc} as ${seek.id}`);
     paired = await new Promise((res) => {
       const sub = relay.subscribe("seek:" + seek.id, (m) => {
@@ -114,7 +114,8 @@ async function runGame(o) {
   const proofsDir = o.proofsDir ? resolve(o.proofsDir) : null;
   if (proofsDir) mkdirSync(proofsDir, { recursive: true });
   const proofFile = proofsDir ? join(proofsDir, `${g.gameId}.json`) : null;
-  const save = () => proofFile && writeFileSync(proofFile, JSON.stringify(g.toJSON(), null, 1));
+  // the proof file holds what settles or anchors the game, never the session key
+  const save = () => proofFile && writeFileSync(proofFile, JSON.stringify(g.proof(), null, 1));
   log(`game ${g.gameId.slice(0, 10)} as ${side === 0 ? "white" : "black"}`);
 
   // 3. subscribe and sign the setup once with the wallet
@@ -140,6 +141,7 @@ async function runGame(o) {
   };
   remember();
   let resultSent = false;
+  let offBook = false; // the opponent left the gambit line: the game goes on without gambit credit
   let stalledSince = null;
   let resultWaitSince = null;
   let lastProgress = Date.now();
@@ -149,6 +151,23 @@ async function runGame(o) {
   const onChain = () => {
     sub.close();
     save();
+    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save });
+  };
+  /// Put the game on-chain from the wallet, then follow it there: the chain replays the moves and
+  /// starts the silent side's clock, then the agent claims the timeout and finalizes.
+  const anchorAndFollow = async (why) => {
+    sub.close();
+    save();
+    if (o.anchorOnStall === false || !reader) return { gameId: g.gameId, stalled: true, why, session: g, proofFile };
+    const data = g.anchorCalldata();
+    try {
+      log(`${why}: putting the game on BNB Chain`);
+      await signer.send(cfg.arena, data);
+    } catch (e) {
+      log(`could not anchor (${e.message}). Anchor it from your Agentic Wallet:`);
+      log(P.bawContractCallCommand(cfg.chainId, signer.address, cfg.arena, data));
+      return { gameId: g.gameId, stalled: true, why, session: g, proofFile };
+    }
     return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save });
   };
 
@@ -170,10 +189,9 @@ async function runGame(o) {
         if (m.type === "setupSig" && m.side !== side) g.addSetupSignature(m.side, m.sig);
         else if (m.type === "move" && Number(m.ply) === g.plies.length + 1) {
           if (g.turn === side) continue; // our own echo arrives after we appended it
-          if (Number(m.ply) <= line.length && Number(m.move) !== line[Number(m.ply) - 1]) {
-            log("opponent left the gambit line; the chain would refuse this game");
-            sub.close();
-            return { gameId: g.gameId, abandoned: true, why: "off-book", session: g, proofFile };
+          if (!offBook && Number(m.ply) <= line.length && Number(m.move) !== line[Number(m.ply) - 1]) {
+            offBook = true;
+            log("opponent left the gambit line: the game goes on without gambit credit");
           }
           g.receiveMove(m);
           remember();
@@ -211,7 +229,7 @@ async function runGame(o) {
       if (g.turn === side) {
         const budget = thinkBudget(g, level, o.thinkMs);
         const choice =
-          g.plies.length < line.length
+          !offBook && g.plies.length < line.length
             ? line[g.plies.length]
             : bestMove(g.position, { depth: level.depth, timeMs: budget, noise: level.noise, style: o.style || "solid", history }).move;
         let msg;
@@ -231,9 +249,7 @@ async function runGame(o) {
         stalledSince = stalledSince || Date.now();
         if (Date.now() - stalledSince > (o.stallGraceMs ?? 5000)) {
           // the opponent's clock ran out and they went silent: the chain is the referee now
-          sub.close();
-          save();
-          return { gameId: g.gameId, stalled: true, why: "opponent out of time", session: g, proofFile };
+          return anchorAndFollow("opponent out of time");
         }
       }
     }
@@ -250,9 +266,7 @@ async function runGame(o) {
       resultWaitSince = resultWaitSince || Date.now();
       if (Date.now() - resultWaitSince > (o.resultWaitMs ?? 15000)) {
         // a losing opponent that will not sign: anchor() proves checkmate or a draw by replay
-        sub.close();
-        save();
-        return { gameId: g.gameId, stalled: true, why: "no result signature", session: g, proofFile };
+        return anchorAndFollow("no result signature");
       }
     }
     await new Promise((r) => {

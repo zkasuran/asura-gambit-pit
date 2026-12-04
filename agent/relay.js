@@ -32,6 +32,9 @@ const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; cha
 const READ_METHODS = new Set(["eth_chainId", "eth_blockNumber", "eth_call", "eth_getLogs", "eth_getBlockByNumber", "eth_getTransactionReceipt", "eth_getCode"]);
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
 const HEX = /^0x[0-9a-fA-F]*$/;
+const MAX_SUBS_PER_CHANNEL = 200; // live viewers of one game or the lobby
+const MAX_SUBS_PER_IP = 32;
+const MAX_LOG = 3000; // messages kept per game: a game at the ply cap needs about 2,500
 
 function json(res, status, body, extra = {}) {
   res.writeHead(status, { "content-type": "application/json", "access-control-allow-origin": "*", ...extra });
@@ -74,6 +77,7 @@ export function createRelay(opts) {
   const relayer = relayerWallet ? new NonceManager(relayerWallet) : null;
   const relayerAddress = relayerWallet ? relayerWallet.address : null;
   const arenaIface = new Interface(ARENA_ABI);
+  const arenaReader = provider ? new Contract(cfg.arena, ARENA_ABI, provider) : null;
   const settleSelector = arenaIface.getFunction("settle").selector;
 
   const x = opts.x402 || {};
@@ -88,6 +92,7 @@ export function createRelay(opts) {
   const pairings = new Map(); // seek id -> paired message, replayed to late subscribers
   const games = new Map();
   const subs = new Map();
+  const subsByIp = new Map();
   const hits = new Map();
 
   function publish(channel, msg) {
@@ -98,6 +103,11 @@ export function createRelay(opts) {
   }
 
   function subscribe(req, res, channel) {
+    const ip = req.socket.remoteAddress || "?";
+    if ((subs.get(channel)?.size || 0) >= MAX_SUBS_PER_CHANNEL || (subsByIp.get(ip) || 0) >= MAX_SUBS_PER_IP) {
+      return json(res, 429, { error: "too many live connections" });
+    }
+    subsByIp.set(ip, (subsByIp.get(ip) || 0) + 1);
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive", "access-control-allow-origin": "*" });
     res.write(": connected\n\n");
     if (!subs.has(channel)) subs.set(channel, new Set());
@@ -112,6 +122,10 @@ export function createRelay(opts) {
     req.on("close", () => {
       clearInterval(ping);
       subs.get(channel)?.delete(res);
+      if (subs.get(channel)?.size === 0) subs.delete(channel);
+      const n = (subsByIp.get(ip) || 1) - 1;
+      if (n <= 0) subsByIp.delete(ip);
+      else subsByIp.set(ip, n);
     });
   }
 
@@ -148,7 +162,6 @@ export function createRelay(opts) {
       color,
       gambitId: Math.max(0, Math.floor(Number(b.gambitId || 0))),
       arenaId: Math.max(0, Math.floor(Number(b.arenaId || 0))),
-      handle: typeof b.handle === "string" ? b.handle.replace(/[^a-z0-9-]/gi, "").slice(0, 20) : "",
       createdAt: Math.floor(Date.now() / 1000),
     };
     if (seeks.size > 500) throw bad("lobby full", 503);
@@ -204,6 +217,7 @@ export function createRelay(opts) {
   function postMessage(gameId, m) {
     const room = games.get(gameId);
     if (!room) throw bad("game not found", 404);
+    if (room.log.length >= MAX_LOG) throw bad("this game's message log is full", 429);
     const s = room.session;
     let clean;
     try {
@@ -211,12 +225,12 @@ export function createRelay(opts) {
         const side = Number(m.side);
         if (side !== 0 && side !== 1) throw bad("side must be 0 or 1");
         s.addSetupSignature(side, m.sig);
-        clean = { type: "setupSig", side, sig: m.sig };
+        clean = { type: "setupSig", side, sig: P.lowS(m.sig) };
       } else if (m.type === "move") {
         if (!s.started) throw bad("both setup signatures are needed first");
         const msg = { type: "move", gameId, ply: Number(m.ply), move: Number(m.move), clock: Number(m.clock), head: m.head, sig: m.sig };
         s.receiveMove(msg);
-        clean = msg;
+        clean = { ...msg, sig: P.lowS(m.sig) };
       } else if (m.type === "result") {
         const msg = { type: "result", gameId, plies: Number(m.plies), head: m.head, result: Number(m.result), reason: Number(m.reason), sig: m.sig };
         let side = null;
@@ -235,7 +249,9 @@ export function createRelay(opts) {
       } else if (m.type === "offer") {
         const what = ["draw", "abort", "rematch", "decline"].includes(m.what) ? m.what : null;
         if (!what) throw bad("unknown offer");
-        clean = { type: "offer", what, side: Number(m.side) === 1 ? 1 : 0 };
+        const offer = { type: "offer", gameId, what, side: Number(m.side), ply: Number(m.ply), sig: String(m.sig || "") };
+        if (!s.offerIsGenuine(offer)) throw bad("an offer must be signed by that player's session key for the current ply");
+        clean = offer;
       } else if (m.type === "chain") {
         if (!HEX.test(m.tx || "") || m.tx.length !== 66) throw bad("tx must be a transaction hash");
         clean = { type: "chain", what: String(m.what || "").replace(/[^a-z]/g, "").slice(0, 16), tx: m.tx };
@@ -331,6 +347,7 @@ export function createRelay(opts) {
     const b = await body(req);
     const data = String(b.calldata || "");
     const pr = requirement(req, "settle", "Relay a finished game's proof to PitArena.settle and pay its gas");
+    let gameId = null;
     await withPayment(req, res, {
       pr,
       facilitator,
@@ -338,17 +355,49 @@ export function createRelay(opts) {
       precheck: async () => {
         if (!HEX.test(data) || !data.startsWith(settleSelector)) throw bad("only PitArena.settle calldata can be relayed");
         try {
+          gameId = String(await arenaReader.gameIdOf(arenaIface.decodeFunctionData("settle", data)[0].toArray())).toLowerCase();
           await provider.call({ to: cfg.arena, data, from: relayerAddress });
         } catch (e) {
           throw bad("the proof would revert on-chain: " + (e.shortMessage || e.message), 422);
         }
       },
-      work: async () => {
-        const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
-        const rc = await tx.wait();
-        return { tx: tx.hash, status: rc.status === 1 ? "settled" : "reverted", block: rc.blockNumber };
-      },
+      // one call per game at a time; the proof is checked again right before sending, and a
+      // payment is returned when the game was settled by someone else in the meantime
+      work: (payer, settlement, chosen) =>
+        withGameLock(gameId, async () => {
+          const fail = async (msg) => {
+            const refund = await refundPayment(payer, settlement, chosen);
+            throw Object.assign(bad(msg + (refund ? ". The payment was refunded." : ". The payment was kept: ask the relay operator with its transaction hash."), 409), { refund });
+          };
+          try {
+            await provider.call({ to: cfg.arena, data, from: relayerAddress });
+          } catch (e) {
+            return fail("the proof no longer settles: " + (e.shortMessage || e.message));
+          }
+          const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
+          let rc;
+          try {
+            rc = await tx.wait();
+          } catch {
+            return fail(`the settle transaction reverted: ${tx.hash}`);
+          }
+          return { tx: tx.hash, status: "settled", block: rc.blockNumber };
+        }),
     });
+  }
+
+  /// Return a payment the relay received but could not serve, when the relay is the payee.
+  async function refundPayment(payer, settlement, chosen) {
+    if (!settlement || !settlement.success || !chosen || !relayer || !payer) return null;
+    if (String(chosen.payTo).toLowerCase() !== String(relayerAddress).toLowerCase()) return null;
+    try {
+      const token = new Contract(chosen.asset, ["function transfer(address to, uint256 value) returns (bool)"], relayer);
+      const tx = await token.transfer(payer, BigInt(chosen.amount));
+      await tx.wait();
+      return tx.hash;
+    } catch {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------- dispute relay

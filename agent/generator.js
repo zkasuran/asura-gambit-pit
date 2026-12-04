@@ -3,8 +3,9 @@
 //
 // Searches openings for accepted gambits: one side gives up material, the other takes it, and the
 // engine still rates the gambiting side's position as playable (compensation). Each candidate is
-// checked with the same rules GambitBook enforces on-chain (legal line, 3 to 16 plies, material
-// deficit at the end) before it is proposed. Proposing is one contract call per gambit, credited
+// checked with the same rules GambitBook enforces on-chain (legal line, 3 to 16 plies, ending on
+// the acceptance with the gambiteer to move, down material whatever it plays next) before it is
+// proposed. Proposing is one contract call per gambit, credited
 // to the agent's Agent ID.
 //
 //   node generator.js --relay https://<relay> [--count 3] [--depth 2] [--propose] [--signer baw --wallet <addr>]
@@ -86,6 +87,8 @@ export function generateGambits({ count = 3, depth = 2, seed = Date.now(), maxTr
     const m = chess.material(o.pos);
     const deficit = gambiteer === 0 ? m.black - m.white : m.white - m.black;
     if (deficit < 1) continue;
+    // GambitBook's rule: the gambiteer is to move and no reply wins the material straight back
+    if (o.pos.side !== gambiteer || chess.bestReplyBalance(o.pos) >= 0) continue;
     const packed = chess.packMoves(line);
     if (seen.has(packed)) continue;
     seen.add(packed);

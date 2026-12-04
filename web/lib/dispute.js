@@ -15,7 +15,8 @@ export const STATE = { NONE: 0, ANCHORED: 1, PENDING: 2, SETTLED: 3 };
 
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
-/// Normalise PitArena.gameOf as returned by ethers or by the browser ABI codec (both index by field).
+/// Normalise PitArena.gameOf as returned by ethers or by the browser ABI codec (both index by
+/// field). The struct holds token ids only: wallets and session keys stay internal to the arena.
 export function gameFromChain(r) {
   const n = (i) => Number(r[i]);
   return {
@@ -35,10 +36,10 @@ export function gameFromChain(r) {
     settledBlock: n(18),
     clockWhite: n(19),
     clockBlack: n(20),
-    head: String(r[29]).toLowerCase(),
-    anchoredHead: String(r[30]).toLowerCase(),
-    board: BigInt(r[31]),
-    meta: BigInt(r[32]),
+    head: String(r[25]).toLowerCase(),
+    anchoredHead: String(r[26]).toLowerCase(),
+    board: BigInt(r[27]),
+    meta: BigInt(r[28]),
   };
 }
 

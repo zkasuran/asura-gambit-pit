@@ -55,7 +55,7 @@ export class GameSession {
   addSetupSignature(side, sig) {
     const who = P.recoverAddress(this.gameId, sig);
     if (!P.sameAddress(who, this.walletOf(side))) throw new ProtocolError("BadSetupSignature");
-    this.setupSigs[side === WHITE ? "white" : "black"] = sig;
+    this.setupSigs[side === WHITE ? "white" : "black"] = P.lowS(sig);
   }
 
   get started() {
@@ -124,6 +124,7 @@ export class GameSession {
     if (Number(msg.ply) !== ply) throw new ProtocolError("WrongPly", `expected ply ${ply}`);
     const mover = this.turn;
     if (this.me !== null && mover === this.me) throw new ProtocolError("NotTheirTurn");
+    if (this.status().over) throw new ProtocolError("GameOver", "the game already ended on the board");
     const mv = Number(msg.move);
     const r = chess.tryMove(this._pos, mv);
     if (!r) throw new ProtocolError("IllegalMove");
@@ -146,7 +147,7 @@ export class GameSession {
         }
       }
     }
-    this._append(mv, clock, head, msg.sig, r.pos, nowMs);
+    this._append(mv, clock, head, P.lowS(msg.sig), r.pos, nowMs);
     return { ply, move: mv, clock };
   }
 
@@ -161,6 +162,22 @@ export class GameSession {
   /// Keep any signed head the opponent sends (even a conflicting one) as contest evidence.
   rememberHead(ply, head, sig) {
     this.foreignHeads.push({ ply: Number(ply), head, sig });
+  }
+
+  /// A signed offer (draw, abort, rematch, decline) at the current ply.
+  async signOffer(what) {
+    if (this.me === null || !this.sessionKey) throw new ProtocolError("Spectator");
+    const ply = this.plies.length;
+    const sig = await P.signDigest(this.sessionKey.priv, P.offerDigest(this.gameId, ply, what));
+    return { type: "offer", gameId: this.gameId, what, side: this.me, ply, sig };
+  }
+
+  /// True when an offer is signed by that side's session key or wallet, for the current ply.
+  offerIsGenuine(msg) {
+    const side = Number(msg.side);
+    if ((side !== WHITE && side !== BLACK) || Number(msg.ply) !== this.plies.length || !msg.sig) return false;
+    const signer = P.recoverAddress(P.offerDigest(this.gameId, Number(msg.ply), String(msg.what)), msg.sig);
+    return P.sameAddress(signer, this.sessionOf(side)) || P.sameAddress(signer, this.walletOf(side));
   }
 
   /// Sign a move for the game once it is anchored (PitArena.move). `ply` is the ply the move
@@ -204,7 +221,7 @@ export class GameSession {
     if (!P.sameAddress(signer, this.sessionOf(side)) && !P.sameAddress(signer, this.walletOf(side))) {
       throw new ProtocolError("BadResultSignature");
     }
-    this._addResultSig(side, Number(msg.result), Number(msg.reason), msg.sig);
+    this._addResultSig(side, Number(msg.result), Number(msg.reason), P.lowS(msg.sig));
   }
 
   _addResultSig(side, result, reason, sig) {
