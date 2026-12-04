@@ -25,6 +25,26 @@ export class RelayClient {
     return this.call("POST", path, body || {});
   }
 
+  del(path) {
+    return this.call("DELETE", path);
+  }
+
+  /// The pairing of a seek, or null after `ms`: the relay replays it to a late subscriber.
+  waitPairing(seekId, ms) {
+    return new Promise((res) => {
+      const t = setTimeout(() => {
+        sub.close();
+        res(null);
+      }, ms);
+      const sub = this.subscribe("seek:" + seekId, (m) => {
+        if (m.type !== "paired") return;
+        clearTimeout(t);
+        sub.close();
+        res(m);
+      });
+    });
+  }
+
   /// Subscribe to a channel. onMessage receives parsed JSON. Returns { close }.
   subscribe(channel, onMessage, onError) {
     const ctrl = new AbortController();

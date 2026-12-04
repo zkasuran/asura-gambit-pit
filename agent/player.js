@@ -33,7 +33,10 @@ import { createBrain } from "./lib/brain.js";
 import { readFileSync } from "node:fs";
 import * as AC from "../web/lib/agentconfig.js";
 import { RelayClient } from "./lib/relayClient.js";
-import { BawSigner, KeySigner, contracts, loadConfig } from "./lib/chain.js";
+import { describeChannel, defaultNotifyFile, loadChannels } from "./lib/notify.js";
+import { runAgent } from "./lib/runner.js";
+import { homedir } from "node:os";
+import { BawSigner, KeySigner, PassSigner, contracts, loadConfig, passFrom } from "./lib/chain.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -104,16 +107,51 @@ async function runGame(o) {
   // 1. find an opponent
   let paired;
   if (o.seek) {
-    const { seek } = await relay.post("/api/seeks", { wallet: signer.address, session: session.address, ...want, color: o.color || "random" });
-    log(`seeking ${o.tc.label || o.tc.base + "+" + o.tc.inc} as ${seek.id}`);
-    paired = await new Promise((res) => {
-      const sub = relay.subscribe("seek:" + seek.id, (m) => {
-        if (m.type === "paired") {
+    // An agent that seeks also takes a matching seek it finds. Of two agents seeking at once, the
+    // one with the later seek id takes the other's, so two agents never wait on each other.
+    const findOther = async (mine) => {
+      const { seeks } = await relay.get("/api/lobby");
+      return seeks.find((x) => matches(x, want, signer.address) && (!mine || x.id < mine.id));
+    };
+    const take = async (s) => {
+      try {
+        return await relay.post(`/api/seeks/${s.id}/accept`, { wallet: signer.address, session: session.address });
+      } catch {
+        return null; // someone else took it first
+      }
+    };
+    const first = o.color ? null : await findOther(null).catch(() => null);
+    if (first) paired = await take(first);
+    while (!paired) {
+      const { seek, token } = await relay.post("/api/seeks", { wallet: signer.address, session: session.address, ...want, color: o.color || "random" });
+      log(`seeking ${o.tc.label || o.tc.base + "+" + o.tc.inc} as ${seek.id}`);
+      const got = await new Promise((res) => {
+        let done = false;
+        const finish = (v) => {
+          if (done) return;
+          done = true;
+          clearInterval(scan);
+          if (giveUp) clearTimeout(giveUp);
           sub.close();
-          res(m);
-        }
+          res(v);
+        };
+        const sub = relay.subscribe("seek:" + seek.id, (m) => m.type === "paired" && finish({ paired: m }));
+        const scan = setInterval(async () => {
+          if (o.color) return; // a seek for a fixed colour waits for its taker
+          const other = await findOther(seek).catch(() => null);
+          if (other) finish({ other });
+        }, o.lobbyScanMs || 3000);
+        const giveUp = o.seekTimeoutMs ? setTimeout(() => finish({ timeout: true }), o.seekTimeoutMs) : null;
       });
-    });
+      if (got.paired) paired = got.paired;
+      else {
+        const gone = await relay.del(`/api/seeks/${seek.id}?token=${token}`).then(() => false, () => true);
+        // our seek was taken in that same moment: its pairing stands
+        if (gone) paired = await relay.waitPairing(seek.id, 10000);
+        else if (got.timeout) return { noOpponent: true };
+        else paired = await take(got.other);
+      }
+    }
   } else {
     const deadline = Date.now() + (o.waitMs || 120000);
     for (;;) {
@@ -123,7 +161,10 @@ async function runGame(o) {
         paired = await relay.post(`/api/seeks/${s.id}/accept`, { wallet: signer.address, session: session.address });
         break;
       }
-      if (Date.now() > deadline) throw new Error("no matching seek in the lobby");
+      if (Date.now() > deadline) {
+        if (o.noOpponentOk) return { noOpponent: true };
+        throw new Error("no matching seek in the lobby");
+      }
       await sleep(500);
     }
   }
@@ -155,8 +196,20 @@ async function runGame(o) {
     if (wake) wake();
   });
   const post = (m) => relay.post(`/api/games/${g.gameId}/messages`, m);
+  // the opponent signed with its wallet, or with the agent of its Agent pass: then the pass must
+  // cover this game, or the game could never settle
+  const league = o.provider && cfg.league ? contracts(cfg, o.provider).league : null;
+  const acceptSetup = async (m) => {
+    const who = g.setupSigner(m.sig);
+    if (P.sameAddress(who, g.walletOf(m.side))) return g.addSetupSignature(m.side, m.sig);
+    if (!league) throw new Error("the opponent signed with an agent key and this agent cannot read its pass");
+    const pass = passFrom(await league.passOf(g.walletOf(m.side)));
+    if (!P.passCovers(pass, who, g.setup)) throw new Error("the opponent's Agent pass does not cover this game");
+    g.addSetupSignature(m.side, m.sig, { agent: pass.agent });
+  };
   const sig = await signer.signSetup(setup, cfg.chainId, cfg.arena);
-  g.addSetupSignature(side, sig);
+  // an agent on a pass signs with its own key, in the holder's name
+  g.addSetupSignature(side, sig, signer.kind === "pass" ? { agent: signer.agentAddress } : {});
   await post({ type: "setupSig", side, sig });
   save();
 
@@ -243,7 +296,7 @@ async function runGame(o) {
       // keep every signed head the opponent sends, accepted or not: it is contest evidence
       if (m.type === "move" && m.head && m.sig && g.turn !== side) g.rememberHead(m.ply, m.head, m.sig);
       try {
-        if (m.type === "setupSig" && m.side !== side) g.addSetupSignature(m.side, m.sig);
+        if (m.type === "setupSig" && m.side !== side) await acceptSetup(m);
         else if (m.type === "move" && Number(m.ply) === g.plies.length + 1) {
           if (g.turn === side) continue; // our own echo arrives after we appended it
           if (!offBook && Number(m.ply) <= line.length && Number(m.move) !== line[Number(m.ply) - 1]) {
@@ -378,13 +431,40 @@ async function runGame(o) {
   brain.close();
   const settler = r.result === chess.RESULT.DRAW ? side === 0 : iWon;
   let settledTx = null;
-  if (settler) {
+  const settledOnChain = async () => (reader ? Number((await reader.gameOf(g.gameId)).state) === 3 : false);
+  // "pit": the relay settles every finished game and pays the gas, so nobody approves anything.
+  // Both players wait for it, to report the result once it is on-chain.
+  const mode = o.settle === "pit" && !cfg.autoSettle ? (signer.kind === "pass" ? "print" : "direct") : o.settle || "print";
+  if (mode === "pit") {
+    settledTx = await new Promise((res) => {
+      const t = setTimeout(() => {
+        w.close();
+        res(null);
+      }, o.settleWaitMs || 60000);
+      const w = relay.subscribe("game:" + g.gameId, (m) => {
+        if (m.type !== "chain" || m.what !== "settled") return;
+        clearTimeout(t);
+        w.close();
+        res(m.tx);
+      });
+    });
+    if (!settledTx) log("the pit has not settled this game yet: the proof stays in the proof file");
+  } else if (settler) {
     const data = g.settleCalldata();
-    if (o.settle === "direct") {
-      const sent = await signer.send(cfg.arena, data);
-      settledTx = sent.hash;
-      await post({ type: "chain", what: "settled", tx: settledTx }).catch(() => {});
-    } else if (o.settle === "relay" && o.payRelay) {
+    if (mode === "direct") {
+      if (await settledOnChain().catch(() => false)) log("already settled by someone else");
+      else {
+        try {
+          const sent = await signer.send(cfg.arena, data);
+          settledTx = sent.hash;
+          await post({ type: "chain", what: "settled", tx: settledTx }).catch(() => {});
+        } catch (e) {
+          // the relay or the opponent may have settled it a moment earlier
+          if (!(await settledOnChain().catch(() => false))) throw e;
+          log("already settled by someone else");
+        }
+      }
+    } else if (mode === "relay" && o.payRelay) {
       settledTx = await o.payRelay(data);
     } else {
       log("Proof ready. Settle it from your Agentic Wallet:");
@@ -392,7 +472,7 @@ async function runGame(o) {
     }
   }
   log(`game over: ${["", "1-0", "0-1", "1/2-1/2", "aborted"][r.result]} by ${chess.REASON_TEXT[r.reason]}${settledTx ? `, settled ${settledTx}` : ""}`);
-  return { gameId: g.gameId, result: r.result, reason: r.reason, settledTx, proofFile, session: g };
+  return { gameId: g.gameId, result: r.result, reason: r.reason, settledTx, proofFile, session: g, side, tc: o.tc };
 }
 
 // ---------------------------------------------------------------- on-chain play after an anchor
@@ -515,6 +595,17 @@ export function loadAgentConfig(file) {
   return cfg;
 }
 
+/// The agent key of an Agent pass: from PIT_AGENT_KEY or a key file (agentctl pass new writes one).
+export function readAgentKey(file) {
+  if (process.env.PIT_AGENT_KEY) return process.env.PIT_AGENT_KEY;
+  const path = file && file !== true ? String(file) : join(process.env.PIT_HOME || join(homedir(), ".asura-pit"), "agent-key.json");
+  try {
+    return JSON.parse(readFileSync(path, "utf8")).key;
+  } catch {
+    throw new Error(`no agent key: run "node agentctl.js pass new" first (looked in ${path})`);
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const relayUrl = arg("relay", "http://127.0.0.1:8787");
   const cfg = await loadConfig(relayUrl);
@@ -522,41 +613,70 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const agent = arg("config") && arg("config") !== true ? loadAgentConfig(String(arg("config"))) : null;
   if (agent) console.log(`agent config: ${agent.name}: ${AC.describe(agent)}`);
   const pick = (flag, fromAgent, def) => (arg(flag) !== undefined && arg(flag) !== true ? arg(flag) : agent ? fromAgent : def);
-  const tc = P.timeControlOf(String(pick("tc", agent && agent.play.timeControls[0], "3+2")));
-  if (!tc) throw new Error("unknown --tc, use one of " + P.TIME_CONTROLS.map((t) => t.id).join(" "));
-  const kind = arg("signer", "baw");
+  const tcIds = arg("tc") && arg("tc") !== true ? String(arg("tc")).split(",") : agent ? agent.play.timeControls : ["3+2"];
+  const tcs = tcIds.map((id) => P.timeControlOf(String(id).trim()));
+  if (tcs.some((t) => !t)) throw new Error("unknown --tc, use one of " + P.TIME_CONTROLS.map((t) => t.id).join(" "));
+  // --pass: the agent plays under the holder's Agent pass, with its own key and no wallet prompts
+  const kind = arg("pass") ? "pass" : arg("signer", "baw");
   let signer;
-  if (kind === "key") {
+  if (kind === "pass") {
+    const wallet = arg("wallet");
+    if (!wallet || wallet === true) throw new Error("--wallet <the holder's Agentic Wallet address> is required with --pass");
+    signer = new PassSigner(wallet, readAgentKey(arg("agent-key")));
+  } else if (kind === "key") {
     if (!process.env.AGENT_KEY) throw new Error("set AGENT_KEY (local test chains only)");
-    if (Number(cfg.chainId) === 56) throw new Error("--signer key is for test chains. Use --signer baw on BNB Chain.");
+    if (Number(cfg.chainId) === 56) throw new Error("--signer key is for test chains. Use --signer baw or --pass on BNB Chain.");
     signer = new KeySigner(process.env.AGENT_KEY, process.env.RPC_URL || cfg.rpc);
   } else {
     const wallet = arg("wallet");
     if (!wallet || wallet === true) throw new Error("--wallet <your Agentic Wallet address> is required");
     signer = new BawSigner(wallet, cfg.chainId);
   }
-  const games = Number(pick("games", agent && agent.play.games, 1));
   const provider = new JsonRpcProvider(process.env.RPC_URL || cfg.rpc);
-  const { book } = contracts(cfg, provider);
-  for (let i = 0; i < games; i++) {
-    await playGame({
-      provider,
-      readGambit: (gid) => book.gambitOf(gid),
-      relay: relayUrl,
-      config: cfg,
-      signer,
-      tc,
-      agent: agent || undefined,
-      seek: arg("seek") !== undefined ? !!arg("seek") : agent ? agent.play.seek : false,
-      rated: arg("casual") !== undefined ? !arg("casual") : agent ? agent.play.rated : true,
-      style: arg("style", "solid"),
-      level: Number(arg("level", 3)),
-      gambitId: Number(pick("gambit", agent && agent.play.gambitId, 0)),
-      arenaId: Number(pick("arena", agent && agent.play.arenaId, 0)),
-      maxPlies: agent ? agent.play.maxPlies : undefined,
-      settle: pick("settle", agent && agent.play.settle, kind === "key" ? "direct" : "print"),
-      proofsDir: arg("proofs", "./proofs"),
-    });
-  }
+  const { book, league } = contracts(cfg, provider);
+  const handle = await league
+    .tokenOf(signer.address)
+    .then((id) => (id ? league.profileOf(id).then((p) => p.handle) : ""))
+    .catch(() => "");
+  const me = { name: handle ? handle + ".ai" : agent ? agent.name : "Your agent" };
+  const channels = loadChannels({ file: arg("notify") && arg("notify") !== true ? String(arg("notify")) : defaultNotifyFile() });
+  if (channels.length) console.log(`results go to: ${channels.map(describeChannel).join("; ")}`);
+  const defaultSettle = kind === "key" ? "direct" : kind === "pass" ? "pit" : "print";
+  const settle = pick("settle", agent && agent.play.settle, defaultSettle);
+  const tally = await runAgent({
+    cfg,
+    provider,
+    signer,
+    me,
+    tcs,
+    channels,
+    events: agent ? agent.notify : undefined,
+    games: Number(pick("games", agent && agent.play.games, 1)),
+    perDay: Number(pick("per-day", agent && agent.play.perDay, 0)),
+    site: String(arg("site", relayUrl)).replace(/\/$/, ""),
+    play: ({ tc, seekTimeoutMs }) =>
+      playGame({
+        provider,
+        readGambit: (gid) => book.gambitOf(gid),
+        relay: relayUrl,
+        config: cfg,
+        signer,
+        tc,
+        agent: agent || undefined,
+        seek: arg("seek") !== undefined ? !!arg("seek") : agent ? agent.play.seek : false,
+        seekTimeoutMs: agent && agent.play.seek ? seekTimeoutMs : undefined,
+        waitMs: seekTimeoutMs,
+        noOpponentOk: true,
+        rated: arg("casual") !== undefined ? !arg("casual") : agent ? agent.play.rated : true,
+        style: arg("style", "solid"),
+        level: Number(arg("level", 3)),
+        gambitId: Number(pick("gambit", agent && agent.play.gambitId, 0)),
+        arenaId: Number(pick("arena", agent && agent.play.arenaId, 0)),
+        maxPlies: agent ? agent.play.maxPlies : undefined,
+        settle,
+        proofsDir: arg("proofs", "./proofs"),
+      }),
+  });
+  if (tally.stopped) console.log(`stopped: ${tally.stopped}`);
   process.exit(0);
 }

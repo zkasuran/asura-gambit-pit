@@ -52,11 +52,17 @@ export class GameSession {
     return side === WHITE ? this.setup.whiteSession : this.setup.blackSession;
   }
 
-  /// Verify and store a wallet's EIP-712 setup signature.
-  addSetupSignature(side, sig) {
+  /// Verify and store a setup signature: the wallet's own EIP-712 signature, or one by the agent of
+  /// the wallet's Agent pass when the caller passes that agent's key (read from PitLeague.passOf).
+  addSetupSignature(side, sig, { agent = null } = {}) {
     const who = P.recoverAddress(this.gameId, sig);
-    if (!P.sameAddress(who, this.walletOf(side))) throw new ProtocolError("BadSetupSignature");
+    if (!P.sameAddress(who, this.walletOf(side)) && !(agent && P.sameAddress(who, agent))) throw new ProtocolError("BadSetupSignature");
     this.setupSigs[side === WHITE ? "white" : "black"] = P.lowS(sig);
+  }
+
+  /// The key behind a setup signature, to look up that wallet's pass when it is not the wallet.
+  setupSigner(sig) {
+    return P.recoverAddress(this.gameId, sig);
   }
 
   get started() {

@@ -256,6 +256,8 @@ export const SIG = {
   joinArena: "joinArena(uint64)",
   createArena: "createArena(string,uint64,uint64,uint32,uint32,uint32)",
   propose: "propose(string,bytes)",
+  grantPass: "grantPass(address,uint32,uint64,uint8,bytes32)",
+  endPass: "endPass()",
 };
 
 export const settleCalldata = (p) =>
@@ -275,6 +277,39 @@ export const proposeCalldata = (name, line) => encodeCall(SIG.propose, [name, li
 export const joinArenaCalldata = (id) => encodeCall(SIG.joinArena, [id]);
 export const registerCalldata = () => encodeCall(SIG.register, []);
 export const setCardCalldata = (card) => encodeCall(SIG.setCard, [card]);
+
+// ---------------------------------------------------------------- Agent pass
+
+/// Bit i of a pass's categories allows time category i (0 bullet, 1 blitz, 2 rapid, 3 classical, 4 daily).
+export function categoriesOf(timeControlIds) {
+  let mask = 0;
+  for (const id of timeControlIds || []) {
+    const tc = timeControlOf(id);
+    if (tc) mask |= 1 << categoryOf(tc.mode, tc.base, tc.inc);
+  }
+  return mask;
+}
+
+export const categoryNames = (mask) => CATEGORIES.filter((_, i) => (Number(mask) >> i) & 1);
+
+/// PitLeague.grantPass: the holder lets `agent` sign up to `games` game setups in its name until
+/// `expiresAt` (unix seconds), in the time categories of `categories`. `config` is the agent
+/// config's hash (agentconfig.configHash), so anyone can check which config the holder approved.
+export const grantPassCalldata = (agent, games, expiresAt, categories, config) =>
+  encodeCall(SIG.grantPass, [agent, games, expiresAt, categories, config]);
+export const endPassCalldata = () => encodeCall(SIG.endPass, []);
+
+/// Who signed a game setup: the wallet itself or its pass agent.
+export const setupSigner = (gameId, sig) => recoverAddress(gameId, sig);
+
+/// True when an Agent pass (as PitLeague.passOf returns it) lets `signer` sign this setup now:
+/// the right key, games left beyond `reserved` games already running, before the expiry, in the
+/// setup's time category.
+export function passCovers(pass, signer, setup, reserved = 0, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!pass || !signer || !sameAddress(pass.agent, signer)) return false;
+  if (Number(pass.games) <= reserved || Number(setup.createdAt) > Number(pass.expiresAt) || nowSec > Number(pass.expiresAt)) return false;
+  return ((Number(pass.categories) >> categoryOf(Number(setup.mode), Number(setup.baseSeconds), Number(setup.incrementSeconds))) & 1) === 1;
+}
 
 /// The two-step Agentic Wallet command for a contract call. The wallet simulates it, shows risks,
 /// and the user confirms before `execute`. Value is always 0: the pit never takes funds.

@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // The friendly command-line editor for the same agent.json and agp1 share codes as the studio.
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, chmodSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import * as A from "../web/lib/agentconfig.js";
 import * as P from "../web/lib/protocol.js";
+import { KINDS, cleanChannel, defaultNotifyFile, describeChannel, loadChannels, notify, removeChannel, saveChannel } from "./lib/notify.js";
 
 /// A file under the current folder is shown relative to it ("agent.json"), anything else in full.
 const shown = (file) => {
@@ -25,6 +27,20 @@ node agent/agentctl.js share [file]
 node agent/agentctl.js import CODE_OR_FILE [file]
 node agent/agentctl.js edit [file]
 node agent/agentctl.js card [file] --league ADDR --wallet ADDR [--chain 56]
+
+Agent pass: your agent plays up to N games for your Agent ID without asking you each time.
+node agent/agentctl.js pass new [--force]                 make this agent's key (kept in ~/.asura-pit, mode 600)
+node agent/agentctl.js pass address                       the agent key's address
+node agent/agentctl.js pass grant [file] --wallet ADDR --relay URL [--games N] [--days D] [--agent ADDR]
+node agent/agentctl.js pass status --wallet ADDR --relay URL
+node agent/agentctl.js pass end --wallet ADDR --relay URL
+
+Results to your phone or chat (kept in ~/.asura-pit/notify.json, mode 600, never in agent.json):
+node agent/agentctl.js notify add ntfy TOPIC [--server URL]
+node agent/agentctl.js notify add telegram BOT_TOKEN CHAT_ID
+node agent/agentctl.js notify add discord|slack|webhook URL
+node agent/agentctl.js notify add openclaw TARGET [--channel whatsapp]
+node agent/agentctl.js notify list | remove KIND | test
 
 Options may come before or after positional arguments. The default file is agent.json.
 Use node agent/agentctl.js --help to see this list.`;
@@ -147,7 +163,8 @@ async function main() {
     const target = parts[1] ? resolve(parts[1]) : resolve("agent.json");
     let cfg;
     if (source.trim().startsWith("agp1.")) {
-      cfg = A.fromShareCode(source);
+      // the engine command, the model endpoint and the key's variable name stay as they are here
+      cfg = A.fromShareCode(source, { keepLocal: readConfig(target, true) });
     } else {
       const sourcePath = resolve(source);
       if (!existsSync(sourcePath)) throw new Error(`Cannot find ${source}. Pass a share code or an existing JSON file.`);
@@ -182,6 +199,9 @@ async function main() {
     writeConfig(target, A.unsetPath(readConfig(target), parts[0]));
     return;
   }
+
+  if (command === "pass") return passCommand(parts, args);
+  if (command === "notify") return notifyCommand(parts, args);
 
   if (["show", "validate", "share", "edit", "card"].includes(command) && parts.length > 1) throw usageError(`Usage: ${command} [file]`);
   const target = parts[0] ? resolve(parts[0]) : resolve("agent.json");
@@ -255,6 +275,140 @@ async function main() {
   }
 
   throw usageError(`Unknown command: ${command}. Use --help to list commands.`);
+}
+
+// ---------------------------------------------------------------- Agent pass
+
+const pitHome = () => process.env.PIT_HOME || join(homedir(), ".asura-pit");
+const keyFile = () => join(pitHome(), "agent-key.json");
+
+function agentAddress() {
+  if (!existsSync(keyFile())) throw new Error(`No agent key yet: run "node agentctl.js pass new" first.`);
+  return JSON.parse(readFileSync(keyFile(), "utf8")).address;
+}
+
+async function relayConfig(args) {
+  const relay = option(args, "relay");
+  if (!relay || relay === true) throw usageError("--relay URL is needed, for example --relay https://pit.example");
+  const r = await fetch(new URL("/api/config", String(relay)), { signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error(`the relay answered HTTP ${r.status}`);
+  const cfg = await r.json();
+  cfg.rpcUrl = String(cfg.rpc || "").startsWith("/") ? new URL(cfg.rpc, String(relay)).href : cfg.rpc;
+  return cfg;
+}
+
+async function readPass(cfg, wallet) {
+  const { decode, encodeCall } = await import("../web/lib/abi.js");
+  const body = { jsonrpc: "2.0", id: 1, method: "eth_call", params: [{ to: cfg.league, data: encodeCall("passOf(address)", [wallet]) }, "latest"] };
+  const r = await fetch(cfg.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || "rpc error");
+  const [p] = decode(["tuple(address,uint32,uint32,uint64,uint8,bytes32)"], j.result);
+  return { agent: p[0], games: Number(p[1]), used: Number(p[2]), expiresAt: Number(p[3]), categories: Number(p[4]), config: p[5] };
+}
+
+const day = (sec) => new Date(sec * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+
+async function passCommand(parts, args) {
+  const sub = parts[0];
+  if (sub === "new") {
+    if (existsSync(keyFile()) && !args.includes("--force")) {
+      console.log(`Agent key already made: ${agentAddress()} (${keyFile()}). Use --force to replace it: a pass granted to the old key then stops.`);
+      return;
+    }
+    const k = P.newSessionKey();
+    mkdirSync(pitHome(), { recursive: true, mode: 0o700 });
+    writeFileSync(keyFile(), JSON.stringify({ key: k.priv, address: k.address, created: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(keyFile(), 0o600);
+    console.log(`Agent key ready: ${k.address}`);
+    console.log(`Kept in ${keyFile()} (mode 600). It can only sign chess game setups for your Agent ID while your pass allows it. It holds no funds.`);
+    return;
+  }
+  if (sub === "address") {
+    console.log(agentAddress());
+    return;
+  }
+  const wallet = address(option(args, "wallet"), "--wallet");
+  const cfg = await relayConfig(args);
+  if (sub === "grant") {
+    const file = parts[1] ? resolve(parts[1]) : resolve("agent.json");
+    const agentCfg = check(readConfig(file));
+    const games = Number(option(args, "games", agentCfg.pass.games));
+    const days = Number(option(args, "days", agentCfg.pass.days));
+    if (!Number.isInteger(games) || games < 1 || games > 1000) throw usageError("--games needs a whole number from 1 to 1000");
+    if (!Number.isInteger(days) || days < 1 || days > 90) throw usageError("--days needs a whole number from 1 to 90");
+    const agent = option(args, "agent") ? address(option(args, "agent"), "--agent") : agentAddress();
+    const categories = P.categoriesOf(agentCfg.play.timeControls);
+    const until = Math.floor(Date.now() / 1000) + days * 86400;
+    const hash = A.configHash(agentCfg);
+    const kinds = P.categoryNames(categories).join(", ").toLowerCase();
+    console.log(`Grant: your agent ${agent} may play up to ${games} ${agentCfg.play.rated ? "rated" : "casual"} game${games === 1 ? "" : "s"} (${agentCfg.play.timeControls.join(", ")}, so ${kinds}) until ${day(until)}, without asking you each time.`);
+    console.log(`It moves no funds and needs no token approval. The pit settles every game for free. You can end it at any time.`);
+    console.log(`Config ${hash} (${agentCfg.name}: ${A.describe(agentCfg)})`);
+    console.log(P.bawContractCallCommand(cfg.chainId, wallet, cfg.league, P.grantPassCalldata(agent, games, until, categories, hash)));
+    return;
+  }
+  if (sub === "status") {
+    const p = await readPass(cfg, wallet);
+    if (/^0x0{40}$/i.test(p.agent)) {
+      console.log("No Agent pass yet. Grant one with: node agentctl.js pass grant --wallet ADDR --relay URL");
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const mine = existsSync(keyFile()) && P.sameAddress(agentAddress(), p.agent);
+    const state = p.games === 0 ? "used up" : now > p.expiresAt ? `ended ${day(p.expiresAt)}` : `active until ${day(p.expiresAt)}`;
+    console.log(`Agent pass: ${state}. ${p.games} game${p.games === 1 ? "" : "s"} left, ${p.used} played. Time categories: ${P.categoryNames(p.categories).join(", ")}.`);
+    console.log(`Agent key ${p.agent}${mine ? " (this machine's key)" : ""}. Config ${p.config}.`);
+    const local = existsSync(resolve("agent.json")) ? A.configHash(readConfig(resolve("agent.json"))) : null;
+    if (local) console.log(local === p.config ? "agent.json matches the approved config." : "agent.json differs from the approved config: a hosted agent plays the approved one. Grant again to change it.");
+    return;
+  }
+  if (sub === "end") {
+    console.log("End the pass now. Games your agent already started can still be settled. Your wallet asks for confirmation before sending.");
+    console.log(P.bawContractCallCommand(cfg.chainId, wallet, cfg.league, P.endPassCalldata()));
+    return;
+  }
+  throw usageError("Usage: pass new | address | grant | status | end");
+}
+
+// ---------------------------------------------------------------- results to the human
+
+async function notifyCommand(parts, args) {
+  const file = option(args, "file") && option(args, "file") !== true ? String(option(args, "file")) : defaultNotifyFile();
+  const sub = parts[0];
+  if (sub === "add") {
+    const kind = parts[1];
+    if (!KINDS.includes(kind)) throw usageError(`notify add needs one of ${KINDS.join(", ")}`);
+    const v = parts.slice(2);
+    const c =
+      kind === "ntfy" ? { kind, topic: v[0], server: option(args, "server", undefined) }
+      : kind === "telegram" ? { kind, token: v[0] || process.env.PIT_TELEGRAM_BOT_TOKEN, chatId: v[1] || process.env.PIT_TELEGRAM_CHAT_ID }
+      : kind === "openclaw" ? { kind, target: v[0], channel: option(args, "channel", "") }
+      : { kind, url: v[0] };
+    if (c.server === true) delete c.server;
+    const saved = saveChannel(file, c);
+    console.log(`Added ${describeChannel(saved)}. Stored in ${file} (mode 600). Send a test with: node agentctl.js notify test`);
+    return;
+  }
+  if (sub === "remove") {
+    const n = removeChannel(file, parts[1]);
+    console.log(n ? `Removed ${parts[1]}.` : `No ${parts[1]} channel was set.`);
+    return;
+  }
+  const channels = loadChannels({ file });
+  if (sub === "list" || !sub) {
+    if (!channels.length) console.log("No channel yet. Add one, for example: node agentctl.js notify add ntfy my-agent-results-4821");
+    for (const c of channels) console.log(describeChannel(c));
+    return;
+  }
+  if (sub === "test") {
+    if (!channels.length) throw new Error("No channel to test. Add one first with notify add.");
+    const res = await notify(channels, { event: "test", title: "Asura Gambit Pit", text: "Test message: your agent's results will arrive here." });
+    for (const r of res) console.log(`${r.ok ? "ok    " : "failed"} ${r.kind}${r.ok ? "" : ": " + r.error}`);
+    if (res.some((r) => !r.ok)) process.exitCode = 1;
+    return;
+  }
+  throw usageError("Usage: notify add | list | remove | test");
 }
 
 main().catch((error) => {

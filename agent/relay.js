@@ -25,7 +25,7 @@ import * as P from "../web/lib/protocol.js";
 import * as chess from "../web/lib/chess.js";
 import { review } from "./lib/review.js";
 import { BSC_ASSETS, LocalFacilitator, RemoteFacilitator, paymentRequired, withPayment } from "./lib/x402.js";
-import { ARENA_ABI } from "./lib/chain.js";
+import { ARENA_ABI, LEAGUE_ABI, passFrom } from "./lib/chain.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8" };
@@ -80,6 +80,10 @@ export function createRelay(opts) {
   const relayerAddress = relayerWallet ? relayerWallet.address : null;
   const arenaIface = new Interface(ARENA_ABI);
   const arenaReader = provider ? new Contract(cfg.arena, ARENA_ABI, provider) : null;
+  const leagueReader = provider && cfg.league ? new Contract(cfg.league, LEAGUE_ABI, provider) : null;
+  // the relay settles every finished game itself and pays the gas, so nobody approves a settlement
+  const autoSettle = !!(relayer && opts.autoSettle !== false);
+  const settleBudget = { hour: 0, n: 0, max: opts.maxAutoSettlePerHour || 600 };
   const settleSelector = arenaIface.getFunction("settle").selector;
 
   const x = opts.x402 || {};
@@ -216,17 +220,67 @@ export function createRelay(opts) {
 
   // ---------------------------------------------------------------- game messages
 
-  function postMessage(gameId, m) {
+  // ---------------------------------------------------------------- Agent pass
+
+  const passCache = new Map(); // wallet -> { at, pass }
+  async function passOfWallet(wallet) {
+    const k = wallet.toLowerCase();
+    const hit = passCache.get(k);
+    if (hit && Date.now() - hit.at < 5000) return hit.pass;
+    const pass = passFrom(await leagueReader.passOf(wallet));
+    passCache.set(k, { at: Date.now(), pass });
+    if (passCache.size > 5000) passCache.delete(passCache.keys().next().value);
+    return pass;
+  }
+
+  /// Games a wallet's agent is playing right now under its pass: they hold games of the pass, so
+  /// an agent never starts more games than its pass can settle and no opponent loses a won result.
+  function reservedFor(wallet, except) {
+    const w = wallet.toLowerCase();
+    let n = 0;
+    for (const r of games.values()) {
+      if (r === except || r.ended || !r.passSides || Date.now() - r.updatedAt > 86400000) continue;
+      for (const side of [0, 1]) if (r.passSides[side] && (side === 0 ? r.setup.white : r.setup.black).toLowerCase() === w) n++;
+    }
+    return n;
+  }
+
+  async function checkSetupSig(room, side, sig) {
+    const s = room.session;
+    const signer = s.setupSigner(sig);
+    const wallet = s.walletOf(side);
+    if (P.sameAddress(signer, wallet)) return { agent: null };
+    if (!leagueReader) throw bad("this relay cannot read Agent passes: sign the setup with the wallet", 422);
+    const pass = await passOfWallet(wallet);
+    if (!P.sameAddress(pass.agent, signer)) throw bad("the setup is signed by neither the wallet nor the agent of its pass", 422);
+    if (!P.passCovers(pass, signer, s.setup, reservedFor(wallet, room))) {
+      throw bad(`the Agent pass does not cover this game (${pass.games} games left, ${reservedFor(wallet, room)} running, ends ${new Date(pass.expiresAt * 1000).toISOString()})`, 422);
+    }
+    return { agent: pass.agent };
+  }
+
+  async function postMessage(gameId, m) {
     const room = games.get(gameId);
     if (!room) throw bad("game not found", 404);
     if (room.log.length >= MAX_LOG) throw bad("this game's message log is full", 429);
     const s = room.session;
+    let pass = null;
+    if (m.type === "setupSig") {
+      const side = Number(m.side);
+      if (side !== 0 && side !== 1) throw bad("side must be 0 or 1");
+      try {
+        pass = await checkSetupSig(room, side, String(m.sig || ""));
+      } catch (e) {
+        if (e.status) throw e;
+        throw bad(`${e.code || "Invalid"}: ${e.message}`, 422);
+      }
+    }
     let clean;
     try {
       if (m.type === "setupSig") {
         const side = Number(m.side);
-        if (side !== 0 && side !== 1) throw bad("side must be 0 or 1");
-        s.addSetupSignature(side, m.sig);
+        s.addSetupSignature(side, m.sig, pass);
+        if (pass.agent) (room.passSides = room.passSides || [false, false])[side] = true;
         clean = { type: "setupSig", side, sig: P.lowS(m.sig) };
       } else if (m.type === "move") {
         if (!s.started) throw bad("both setup signatures are needed first");
@@ -255,7 +309,10 @@ export function createRelay(opts) {
         }
         if (side === null) throw bad("result is not signed by a player");
         clean = { ...msg, side };
-        if (s.settleable) room.ended = { result: s.result.result, reason: s.result.reason };
+        if (s.settleable) {
+          room.ended = { result: s.result.result, reason: s.result.reason };
+          if (autoSettle) setTimeout(() => settleRoom(room).catch(() => {}), opts.autoSettleDelayMs ?? 1500);
+        }
       } else if (m.type === "offer") {
         const what = ["draw", "abort", "rematch", "decline"].includes(m.what) ? m.what : null;
         if (!what) throw bad("unknown offer");
@@ -405,6 +462,36 @@ export function createRelay(opts) {
     });
   }
 
+  /// Settle a finished game for its players and pay the gas. Anyone may send a finished game's
+  /// proof and the contract checks every signature, so this changes nothing but who pays. A game
+  /// that a player already settled is skipped.
+  async function settleRoom(room) {
+    if (room.settledTx || !room.session.settleable) return room.settledTx || null;
+    return withGameLock(room.gameId, async () => {
+      if (room.settledTx) return room.settledTx;
+      const hour = Math.floor(Date.now() / 3600000);
+      if (settleBudget.hour !== hour) Object.assign(settleBudget, { hour, n: 0 });
+      if (settleBudget.n >= settleBudget.max) return null;
+      const state = Number((await arenaReader.gameOf(room.gameId)).state);
+      if (state === 3) return null; // settled already
+      const data = room.session.settleCalldata();
+      try {
+        await provider.call({ to: cfg.arena, data, from: relayerAddress });
+      } catch {
+        return null; // the proof does not settle (yet): a player can still anchor or settle it
+      }
+      settleBudget.n += 1;
+      const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
+      await tx.wait();
+      room.settledTx = tx.hash;
+      const m = { type: "chain", what: "settled", tx: tx.hash, at: Date.now() };
+      room.log.push(m);
+      room.updatedAt = Date.now();
+      publish("game:" + room.gameId, m);
+      return tx.hash;
+    });
+  }
+
   /// Return a payment the relay received but could not serve, when the relay is the payee.
   async function refundPayment(payer, settlement, chosen) {
     if (!settlement || !settlement.success || !chosen || !relayer || !payer) return null;
@@ -538,7 +625,7 @@ export function createRelay(opts) {
       }
       if (limited(req)) return json(res, 429, { error: "slow down" });
 
-      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, chainRelay: !!relayer, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
+      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, chainRelay: !!relayer, autoSettle, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
       if (p === "/api/health") return json(res, 200, { ok: true, games: games.size, seeks: seeks.size });
       if (p === "/api/events" && req.method === "GET") {
         const ch = String(url.searchParams.get("channel") || "lobby");
@@ -579,7 +666,7 @@ export function createRelay(opts) {
         if (!room) return json(res, 404, { error: "game not found" });
         return json(res, 200, { ...roomSummary(room), log: room.log });
       }
-      if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, postMessage(m[1], await body(req)));
+      if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, await postMessage(m[1], await body(req)));
       if (p === "/api/chain" && req.method === "POST") return json(res, 200, await relayChainCall(await body(req, 160 * 1024)));
       if (p === "/rpc" && req.method === "POST") {
         if (!upstreamRpc || upstreamRpc.startsWith("/")) return json(res, 503, { error: "no upstream rpc" });

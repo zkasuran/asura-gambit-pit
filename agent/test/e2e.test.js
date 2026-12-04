@@ -20,7 +20,9 @@ import { RelayClient } from "../lib/relayClient.js";
 import { GameSession } from "../../web/lib/session.js";
 import { bestMove } from "../../web/lib/engine.js";
 import { generateGambits } from "../generator.js";
-import { KeySigner, contracts } from "../lib/chain.js";
+import { KeySigner, PassSigner, contracts, passFrom } from "../lib/chain.js";
+import { runAgent } from "../lib/runner.js";
+import * as AC from "../../web/lib/agentconfig.js";
 import { signExactPayment, x402Fetch } from "../lib/x402.js";
 import * as P from "../../web/lib/protocol.js";
 import * as chess from "../../web/lib/chess.js";
@@ -595,4 +597,132 @@ test("the relay refuses forged, replayed or too fast chat lines", async () => {
   assert.equal((await post({ ...m1, seq: 2, text: "edited" })).status, 400, "a changed text breaks the signature");
   assert.equal((await post({ ...(await B.signChat("hi")), side: 0 })).status, 400, "black cannot speak as white");
   assert.equal((await post(await W.signChat("too fast"))).status, 429, "one line a second");
+});
+
+// ---------------------------------------------------------------- Agent pass: autonomous play
+
+/// A local endpoint standing in for a webhook (or ntfy, Discord, Slack): it records every event.
+async function hookServer() {
+  const got = [];
+  const srv = createHttpServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      try {
+        got.push(JSON.parse(raw));
+      } catch {
+        got.push({ raw });
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  return { got, url: `http://127.0.0.1:${srv.address().port}/hook`, close: () => srv.close() };
+}
+
+async function grant(i, agentAddress, games, days, timeControls, cfgFor) {
+  const holder = new Wallet(KEYS[i], provider);
+  const until = Math.max(await chainNow(), Math.floor(Date.now() / 1000)) + days * 86400;
+  const hash = AC.configHash(cfgFor || AC.PRESETS.solid);
+  // a raw call: ethers shares identical reads for 250 ms, and a grant right after another reads a stale nonce
+  const nonce = Number(await provider.send("eth_getTransactionCount", [holder.address, "pending"]));
+  await (await c.league.connect(holder).grantPass(agentAddress, games, until, P.categoriesOf(timeControls), hash, { nonce })).wait();
+  return holder.address;
+}
+
+test("an agent on an Agent pass plays game after game with no wallet prompt, the pit settles them and the human gets each result", { timeout: 180000 }, async () => {
+  const agentKey = P.newSessionKey();
+  const wallet = await grant(2, agentKey.address, 2, 7, ["1+0"]);
+  const holderNonce = await provider.getTransactionCount(wallet);
+  const hook = await hookServer();
+  const quick = AC.normalize({ name: "Bob's agent", brain: { depth: 1, timeMs: 40, noise: 0 }, play: { timeControls: ["1+0"], settle: "pit" }, chat: { enabled: false } });
+  const signer = new PassSigner(wallet, agentKey.priv);
+  // the opponent: a plain agent that keeps a seek open, also settled by the pit
+  let stopHouse = false;
+  const house = (async () => {
+    for (let n = 0; n < 3 && !stopHouse; n++) {
+      await playGame({ relay: relayUrl, config: cfg, signer: player(1), tc: ONE_MIN, seek: true, color: "white", thinkMs: 30, maxPlies: 16, settle: "pit", seekTimeoutMs: 20000, log: dbg("house") }).catch(() => {});
+    }
+  })();
+  try {
+    const tally = await runAgent({
+      cfg: { ...cfg, autoSettle: true },
+      provider,
+      signer,
+      me: { name: "bob.ai" },
+      tcs: [P.timeControlOf("1+0")],
+      games: 5,
+      channels: [{ kind: "webhook", url: hook.url }],
+      site: relayUrl,
+      log: dbg("bob-agent"),
+      seekTimeoutMs: 20000,
+      play: ({ tc, seekTimeoutMs }) => playGame({ relay: relayUrl, config: { ...cfg, autoSettle: true }, provider, signer, agent: quick, tc, seek: false, waitMs: seekTimeoutMs, noOpponentOk: true, thinkMs: 30, maxPlies: 16, settle: "pit", log: dbg("bob") }),
+    });
+    assert.equal(tally.played, 2, "two games, then the pass is used up");
+    assert.match(tally.stopped || "", /used up/);
+    const pass = passFrom(await c.league.passOf(wallet));
+    assert.equal(pass.games, 0);
+    assert.equal(pass.used, 2);
+    assert.equal(await provider.getTransactionCount(wallet), holderNonce, "the holder's wallet sent nothing after the grant");
+    const games = hook.got.filter((e) => e.event === "game");
+    assert.equal(games.length, 2, JSON.stringify(hook.got.map((e) => e.title)));
+    for (const e of games) {
+      assert.ok(e.data.settledTx, "settled on-chain");
+      const rc = await provider.getTransactionReceipt(e.data.settledTx);
+      assert.notEqual(rc.from.toLowerCase(), wallet.toLowerCase(), "the pit paid for the settlement");
+      assert.equal(Number((await c.arena.gameOf(e.data.gameId)).state), 3);
+      assert.match(e.text, /as (white|black) vs alice\.ai: /);
+      assert.match(e.text, /Bullet 1\d\d\d \([+-]\d+\)/, e.text);
+    }
+    assert.ok(hook.got.some((e) => e.event === "pass" && /used up/.test(e.text)), "told that the pass ran out");
+    assert.ok(hook.got.some((e) => e.event === "summary" && /2 games played/.test(e.title)), "a summary at the end");
+  } finally {
+    stopHouse = true;
+    hook.close();
+    await house;
+  }
+});
+
+test("the relay takes an agent's setup signature only when the pass covers that game", { timeout: 60000 }, async () => {
+  const agentKey = P.newSessionKey();
+  const carol = await grant(5, agentKey.address, 3, 7, ["1+0"]); // bullet only
+  const dave = player(6);
+  const [ws, bs] = [P.newSessionKey(), P.newSessionKey()];
+  const mk = async (base) => ({
+    white: carol, black: dave.address, whiteSession: ws.address, blackSession: bs.address,
+    baseSeconds: base, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0, createdAt: await chainNow(), nonce: P.randomNonce(),
+  });
+  const post = (gid, m) => fetch(`${relayUrl}/api/games/${gid}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(m) });
+  const open = async (setup) => (await (await fetch(`${relayUrl}/api/games`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ setup }) })).json()).gameId;
+  const signer = new PassSigner(carol, agentKey.priv);
+  const blitz = await mk(180);
+  const g1 = await open(blitz);
+  assert.equal((await post(g1, { type: "setupSig", side: 0, sig: await signer.signSetup(blitz, cfg.chainId, cfg.arena) })).status, 422, "a blitz game is outside a bullet pass");
+  const bullet = await mk(60);
+  const g2 = await open(bullet);
+  assert.equal((await post(g2, { type: "setupSig", side: 0, sig: await new PassSigner(carol, P.newSessionKey().priv).signSetup(bullet, cfg.chainId, cfg.arena) })).status, 422, "a key that is not the pass's agent");
+  assert.equal((await post(g2, { type: "setupSig", side: 0, sig: await signer.signSetup(bullet, cfg.chainId, cfg.arena) })).status, 201, "the agent's signature on a bullet game");
+});
+
+test("an agent runs no more games at once than its pass can settle", { timeout: 60000 }, async () => {
+  const agentKey = P.newSessionKey();
+  // a holder with no game open on the relay (forge), one game left on the pass
+  const carol = await grant(3, agentKey.address, 1, 7, ["1+0"]);
+  const dave = player(6);
+  const signer = new PassSigner(carol, agentKey.priv);
+  const post = (gid, m) => fetch(`${relayUrl}/api/games/${gid}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(m) });
+  const start = async () => {
+    const [ws, bs] = [P.newSessionKey(), P.newSessionKey()];
+    const setup = {
+      white: carol, black: dave.address, whiteSession: ws.address, blackSession: bs.address,
+      baseSeconds: 60, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0, createdAt: await chainNow(), nonce: P.randomNonce(),
+    };
+    const gid = (await (await fetch(`${relayUrl}/api/games`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ setup }) })).json()).gameId;
+    const a = await post(gid, { type: "setupSig", side: 0, sig: await signer.signSetup(setup, cfg.chainId, cfg.arena) });
+    if (a.status === 201) await post(gid, { type: "setupSig", side: 1, sig: await dave.signSetup(setup, cfg.chainId, cfg.arena) });
+    return a.status;
+  };
+  assert.equal(await start(), 201, "the first game holds the pass's last game");
+  assert.equal(await start(), 422, "a second game at the same time is refused");
 });
