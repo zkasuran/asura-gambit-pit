@@ -225,6 +225,21 @@ export function offerDigest(gameId, ply, what) {
   return keccak256(utf8(`Asura Gambit Pit offer|${String(gameId).toLowerCase()}|${Number(ply)}|${what}`));
 }
 
+// ---------------------------------------------------------------- chat
+
+export const CHAT_MAX = 280; // characters per message
+
+/// Clean chat text: control characters out, whitespace collapsed, at most CHAT_MAX characters.
+export function cleanChat(text) {
+  return String(text ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, CHAT_MAX);
+}
+
+/// Digest a player's session key signs for a chat line. `seq` counts that side's messages from 1,
+/// so a line cannot be replayed, moved to the other side or to another game.
+export function chatDigest(gameId, side, seq, text) {
+  return keccak256(utf8(`Asura Gambit Pit chat|${String(gameId).toLowerCase()}|${Number(side)}|${Number(seq)}|${text}`));
+}
+
 // ---------------------------------------------------------------- calldata
 
 export const SIG = {

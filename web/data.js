@@ -64,6 +64,18 @@ export async function profileByName(name) {
   return { tokenId: id, joinedAt: Number(p[0]), games: Number(p[1]), wins: Number(p[2]), badges: Number(p[3]), streak: Number(p[4]), bestStreak: Number(p[5]), handle: p[8], card: p[9], standings: s.map(standing) };
 }
 
+const walletNames = new Map();
+/// The Agent ID name of a wallet ("alice" for alice.ai), read from the Agent ID contract, or "".
+/// Pages show the name only, never the wallet.
+export async function nameOfWallet(wallet) {
+  if (!isAddr(wallet) || !isAddr(CFG.agentId)) return "";
+  const k = wallet.toLowerCase();
+  if (walletNames.has(k)) return walletNames.get(k);
+  const p = call(CFG.agentId, "handleOf(address)", [wallet], ["string"]).then(([h]) => h || "").catch(() => "");
+  walletNames.set(k, p);
+  return p;
+}
+
 const handleCache = new Map();
 export async function handleOf(tokenId) {
   const k = String(tokenId);
