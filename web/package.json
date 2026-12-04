@@ -1,0 +1,9 @@
+{
+  "name": "asura-gambit-pit-web",
+  "private": true,
+  "type": "module",
+  "description": "Static web app and shared ES modules (rules, protocol, engine) for Asura Gambit Pit.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

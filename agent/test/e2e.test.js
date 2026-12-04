@@ -1,0 +1,505 @@
+// End-to-end on a local Anvil chain with real transactions: deploy everything, then two reference
+// agents play through the relay with session keys, keep the proof locally and settle on-chain.
+// Covers: agreed settlement, x402-paid review, x402-paid settlement relay, a stalling opponent
+// beaten on the on-chain clock, agent-generated gambits and a thematic game, and an opponent who
+// anchors to win on time or to take back moves, answered by the agent on-chain through the relay.
+// Needs anvil: ANVIL=/path/to/anvil node --test test/e2e.test.js
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { readFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ContractFactory, JsonRpcProvider, Wallet, Contract, NonceManager } from "ethers";
+import { createRelay } from "../relay.js";
+import { playGame } from "../player.js";
+import { RelayClient } from "../lib/relayClient.js";
+import { GameSession } from "../../web/lib/session.js";
+import { bestMove } from "../../web/lib/engine.js";
+import { generateGambits } from "../generator.js";
+import { KeySigner, contracts } from "../lib/chain.js";
+import { signExactPayment, x402Fetch } from "../lib/x402.js";
+import * as P from "../../web/lib/protocol.js";
+import * as chess from "../../web/lib/chess.js";
+
+const HERE = fileURLToPath(new URL(".", import.meta.url));
+const OUT = join(HERE, "..", "..", "contracts", "out");
+const ANVIL = process.env.ANVIL || "anvil";
+let RPC; // set in before(), on a port the OS reports free
+
+/// A free local port: bind port 0, read the port the OS chose, release it for Anvil.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+// Anvil's public test keys (zero value, universally known)
+const KEYS = [
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+  "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+  "0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",
+  "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
+  "0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e",
+];
+
+let anvil;
+let relay;
+let relayUrl;
+let cfg;
+let provider;
+let c;
+let usd;
+const silent = () => {};
+
+function artifact(name) {
+  const j = JSON.parse(readFileSync(join(OUT, `${name}.sol`, `${name}.json`), "utf8"));
+  return { abi: j.abi, bytecode: j.bytecode.object };
+}
+
+async function deploy(signer, name, ...args) {
+  const a = artifact(name);
+  const f = new ContractFactory(a.abi, a.bytecode, signer);
+  const k = await f.deploy(...args);
+  await k.waitForDeployment();
+  return k;
+}
+
+async function rpc(method, params = []) {
+  return provider.send(method, params);
+}
+
+async function chainNow() {
+  return (await provider.getBlock("latest")).timestamp;
+}
+
+async function warp(seconds) {
+  await rpc("evm_increaseTime", [seconds]);
+  await rpc("evm_mine", []);
+}
+
+before(async () => {
+  const port = await freePort();
+  RPC = `http://127.0.0.1:${port}`;
+  anvil = spawn(ANVIL, ["--port", String(port), "--silent", "--chain-id", "31337"], { stdio: "ignore" });
+  provider = new JsonRpcProvider(RPC, undefined, { pollingInterval: 50 });
+  for (let i = 0; i < 100; i++) {
+    try {
+      await provider.getBlockNumber();
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  const deployer = new NonceManager(new Wallet(KEYS[0], provider));
+  const aid = await deploy(deployer, "MockAgentId");
+  const engine = await deploy(deployer, "ChessEngine");
+  const league = await deploy(deployer, "PitLeague", await aid.getAddress());
+  const book = await deploy(deployer, "GambitBook", await engine.getAddress(), await league.getAddress());
+  const arena = await deploy(deployer, "PitArena", await engine.getAddress(), await league.getAddress(), await book.getAddress());
+  await (await league.bind(await arena.getAddress(), await book.getAddress())).wait();
+  usd = await deploy(deployer, "MockUSD");
+  const handles = ["", "alice", "bob", "forge"];
+  for (let i = 1; i <= 3; i++) {
+    const w = new Wallet(KEYS[i]);
+    await (await aid.register(w.address, handles[i])).wait();
+    await (await usd.mint(w.address, 10n ** 20n)).wait();
+  }
+  for (const [i, h] of [[5, "carol"], [6, "dave"]]) await (await aid.register(new Wallet(KEYS[i]).address, h)).wait();
+  cfg = {
+    chainId: 31337,
+    rpc: RPC,
+    agentId: await aid.getAddress(),
+    engine: await engine.getAddress(),
+    league: await league.getAddress(),
+    gambitBook: await book.getAddress(),
+    arena: await arena.getAddress(),
+  };
+  c = contracts(cfg, provider);
+  relay = createRelay({
+    config: cfg,
+    relayerKey: KEYS[4],
+    x402: { assets: [{ address: await usd.getAddress(), name: "Mock USD", version: "1", decimals: 18, method: "eip3009" }] },
+  });
+  relayUrl = `http://127.0.0.1:${await relay.listen(0)}`;
+});
+
+after(async () => {
+  if (relay) await relay.close();
+  if (anvil) anvil.kill();
+});
+
+function player(i) {
+  return new KeySigner(KEYS[i], RPC);
+}
+
+const ONE_MIN = { base: 60, inc: 0, mode: 0, label: "1+0" };
+
+test("two agents play a rated bullet game and settle the whole proof in one transaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pit-"));
+  const [a, b] = await Promise.all([
+    playGame({ relay: relayUrl, config: cfg, signer: player(1), tc: ONE_MIN, seek: true, color: "white", level: 2, thinkMs: 15, maxPlies: 70, settle: "direct", proofsDir: dir, log: silent }),
+    playGame({ relay: relayUrl, config: cfg, signer: player(2), tc: ONE_MIN, seek: false, level: 2, thinkMs: 15, maxPlies: 70, settle: "direct", proofsDir: dir, log: silent }),
+  ]);
+  assert.equal(a.gameId, b.gameId);
+  assert.ok(a.settledTx || b.settledTx, "one side settled");
+  const g = await c.arena.gameOf(a.gameId);
+  assert.equal(Number(g.state), 3, "settled on-chain");
+  assert.equal(Number(g.result), a.result);
+  assert.equal(Number(g.plies), a.session.plies.length);
+  assert.equal(g.head, a.session.heads[a.session.plies.length], "on-chain head is the local proof head");
+  // the proof file the agent kept matches
+  const proof = JSON.parse(readFileSync(a.proofFile, "utf8"));
+  assert.equal(proof.transcript, a.session.transcriptHex());
+  // ratings live on the Agent ID token
+  const aliceId = await c.league.tokenOf(player(1).address);
+  assert.equal(aliceId, BigInt(P.keccak256(new TextEncoder().encode("alice"))));
+  const st = await c.league.standingsOf(aliceId);
+  assert.equal(Number(st[0].games), 1, "one bullet game recorded");
+  // the transcript is on-chain in the settlement transaction's event
+  const logs = await c.arena.queryFilter(c.arena.filters.GameTranscript(a.gameId));
+  assert.equal(logs[0].args.transcript, a.session.transcriptHex());
+  // x402: pay for an engine review of the game with an EIP-3009 authorization
+  const payer = new Wallet(KEYS[1]);
+  const before = await usd.balanceOf(new Wallet(KEYS[4]).address);
+  const unpaid = await fetch(`${relayUrl}/x402/review/${a.gameId}`);
+  assert.equal(unpaid.status, 402);
+  assert.ok(unpaid.headers.get("payment-required"));
+  const { response, paid } = await x402Fetch(`${relayUrl}/x402/review/${a.gameId}`, {}, async (pr) => signExactPayment(payer, pr, undefined, await chainNow()));
+  assert.equal(response.status, 200);
+  const rev = await response.json();
+  assert.equal(rev.plies, a.session.plies.length);
+  assert.ok(rev.accuracy.white >= 0 && rev.accuracy.white <= 100);
+  assert.ok(paid && paid.success && paid.transaction, "settled on-chain by the facilitator");
+  assert.equal((await usd.balanceOf(new Wallet(KEYS[4]).address)) - before, 10n ** 16n, "merchant received 0.01");
+});
+
+test("a stalling opponent loses on the on-chain clock: the agent anchors, claims the timeout and finalizes", async () => {
+  const fast = { base: 15, inc: 0, mode: 0, label: "15s" };
+  const dir = mkdtempSync(join(tmpdir(), "pit-"));
+  const aP = playGame({ relay: relayUrl, config: cfg, signer: player(1), tc: fast, seek: true, color: "white", level: 1, thinkMs: 10, stallGraceMs: 300, chainCheckMs: 300, chainPollMs: 150, settle: "direct", proofsDir: dir, log: silent });
+  const b = await playGame({ relay: relayUrl, config: cfg, signer: player(2), tc: fast, seek: false, level: 1, thinkMs: 10, disconnectAfterPly: 3, log: silent });
+  assert.ok(b.disconnected, "black walked away");
+  // white's agent waits out black's clock and the grace, then anchors from its wallet
+  const anchored = await waitFor(async () => {
+    const g = await c.arena.gameOf(b.gameId);
+    return Number(g.state) === 1 ? g : null;
+  }, "the agent's anchor", 1200);
+  assert.ok(Number(anchored.clockBlack) >= P.ANCHOR_GRACE_MS, "black starts with the grace on-chain");
+  await warp(Math.ceil(Number(anchored.clockBlack) / 1000) + 2);
+  await waitFor(async () => Number((await c.arena.gameOf(b.gameId)).state) === 2, "the agent's timeout claim");
+  await warp(31 * 60);
+  const a = await aP;
+  assert.ok(a.onChain, "white followed the game on-chain");
+  const g = await c.arena.gameOf(b.gameId);
+  assert.equal(Number(g.state), 3);
+  assert.equal(Number(g.result), chess.RESULT.WHITE_WINS);
+  assert.equal(Number(g.reason), chess.REASON.TIMEOUT);
+  // the proof file holds the game, never the session key
+  const proof = JSON.parse(readFileSync(a.proofFile, "utf8"));
+  assert.equal(proof.gameId, b.gameId);
+  assert.equal(proof.sessionKey, undefined, "no session key on disk");
+});
+
+test("a generator agent publishes a gambit, then a thematic game is settled through the paid relay", async () => {
+  const [gambit] = generateGambits({ count: 1, seed: 42 });
+  const gen = player(3);
+  await gen.send(cfg.gambitBook, P.proposeCalldata(gambit.name, gambit.line));
+  const id = Number(await c.book.count());
+  const onchain = await c.book.gambitOf(id);
+  assert.equal(onchain.line, gambit.line);
+  assert.equal(Number(onchain.side), gambit.side);
+  assert.equal(onchain.author, await c.league.tokenOf(gen.address));
+
+  const tc = { base: 180, inc: 2, mode: 0, label: "3+2" };
+  const payer = new Wallet(KEYS[1]);
+  const payRelay = async (calldata) => {
+    const { response, paid } = await x402Fetch(`${relayUrl}/x402/settle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata }) }, async (pr) => signExactPayment(payer, pr, undefined, await chainNow()));
+    const j = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(j));
+    assert.ok(paid.success);
+    return j.tx;
+  };
+  const readGambit = (gid) => c.book.gambitOf(gid);
+  const [a, b] = await Promise.all([
+    playGame({ relay: relayUrl, config: cfg, signer: player(1), tc, seek: true, color: "white", gambitId: id, readGambit, level: 2, thinkMs: 10, maxPlies: gambit.uci.length + 6, settle: "relay", payRelay, log: silent }),
+    playGame({ relay: relayUrl, config: cfg, signer: player(2), tc, seek: false, gambitId: id, readGambit, level: 2, thinkMs: 10, maxPlies: gambit.uci.length + 6, settle: "relay", payRelay, log: silent }),
+  ]);
+  const g = await c.arena.gameOf(a.gameId);
+  assert.equal(Number(g.state), 3, "settled by the relay");
+  assert.equal(Number(g.gambitId), id, "credited to the gambit");
+  const after = await c.book.gambitOf(id);
+  assert.equal(Number(after.games), 1);
+  assert.equal(Number(after.players), 2);
+  assert.ok(a.settledTx || b.settledTx);
+});
+
+// ---------------------------------------------------------------- opponents who go on-chain
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/// A hand-driven opponent: accepts an agent's seek through the relay, signs the setup and plays
+/// with its own session key, so a test can make it anchor whenever it likes.
+async function handOpponent(signer, tc) {
+  const rc = new RelayClient(relayUrl);
+  const key = P.newSessionKey();
+  let seek;
+  for (let i = 0; i < 200 && !seek; i++) {
+    const { seeks } = await rc.get("/api/lobby");
+    seek = seeks.find((x) => x.base === tc.base && x.inc === tc.inc && x.mode === tc.mode && !P.sameAddress(x.wallet, signer.address));
+    if (!seek) await sleep(25);
+  }
+  assert.ok(seek, "the agent's seek is in the lobby");
+  const paired = await rc.post(`/api/seeks/${seek.id}/accept`, { wallet: signer.address, session: key.address });
+  const me = P.sameAddress(paired.setup.white, signer.address) ? 0 : 1;
+  const g = new GameSession({ setup: paired.setup, chainId: cfg.chainId, arena: cfg.arena, me, sessionKey: key });
+  const inbox = [];
+  const sub = rc.subscribe("game:" + g.gameId, (m) => inbox.push(m));
+  const post = (m) => rc.post(`/api/games/${g.gameId}/messages`, m);
+  const sig = await signer.signSetup(paired.setup, cfg.chainId, cfg.arena);
+  g.addSetupSignature(me, sig);
+  await post({ type: "setupSig", side: me, sig });
+  const drain = () => {
+    while (inbox.length) {
+      const m = inbox.shift();
+      if (m.type === "setupSig" && m.side !== me) g.addSetupSignature(m.side, m.sig);
+      else if (m.type === "move" && Number(m.ply) === g.plies.length + 1 && g.turn !== me) g.receiveMove(m);
+    }
+  };
+  return {
+    g,
+    me,
+    close: () => sub.close(),
+    /// wait until it is our turn at ply `ply` (1-based ply we are about to play)
+    async waitTurn(ply) {
+      for (let i = 0; i < 400; i++) {
+        drain();
+        if (g.started && g.turn === me && g.plies.length === ply - 1) return;
+        await sleep(25);
+      }
+      throw new Error(`no turn at ply ${ply}`);
+    },
+    /// play one engine move; send it to the relay unless `silent`
+    async move(silent = false) {
+      g.start();
+      const mv = bestMove(g.position, { depth: 1, timeMs: 20 }).move;
+      const msg = await g.makeMove(mv);
+      if (!silent) await post(msg);
+      return msg;
+    },
+  };
+}
+
+async function waitFor(check, what, tries = 400) {
+  for (let i = 0; i < tries; i++) {
+    const v = await check();
+    if (v) return v;
+    await sleep(50);
+  }
+  throw new Error("timed out waiting for " + what);
+}
+
+const BULLET = { base: 60, inc: 0, mode: 0, label: "1+0" };
+const agentOpts = { relay: null, tc: BULLET, seek: true, color: "white", level: 1, thinkMs: 10, chainCheckMs: 300, chainPollMs: 150, log: silent };
+
+test("an opponent who anchors right after its own move cannot win on time: the agent plays on through the relay", async () => {
+  const agent = playGame({ ...agentOpts, relay: relayUrl, config: cfg, signer: player(5) });
+  const dave = player(6);
+  const opp = await handOpponent(dave, BULLET);
+  assert.equal(opp.me, 1, "the hand opponent is black");
+  await opp.waitTurn(2);
+  await opp.move();
+  await opp.waitTurn(4);
+  await opp.move(true); // signs ply 4 but never sends it, then anchors: white's clock runs on-chain now
+  await dave.send(cfg.arena, opp.g.anchorCalldata());
+  opp.close();
+  let g = await c.arena.gameOf(opp.g.gameId);
+  assert.equal(Number(g.state), 1, "anchored with white to move");
+  assert.equal(Number(g.clockWhite), P.ANCHOR_GRACE_MS, "white starts with the grace, not its signed clock");
+
+  // the agent notices, plays ply 5 on-chain with its session key, and the relay pays the gas
+  await waitFor(async () => Number((await c.arena.gameOf(opp.g.gameId)).plies) === 5, "the agent's on-chain move");
+  const played = await waitFor(async () => (await c.arena.queryFilter(c.arena.filters.MovePlayed(opp.g.gameId), 0, await provider.send("eth_blockNumber", [])))[0], "the MovePlayed event");
+  const tx = await provider.getTransaction(played.transactionHash);
+  assert.equal(tx.from, new Wallet(KEYS[4]).address, "sent by the relay");
+
+  // dave stays silent; once his on-chain clock runs out the agent claims the game
+  g = await c.arena.gameOf(opp.g.gameId);
+  await warp(Math.ceil(Number(g.clockBlack) / 1000) + 2);
+  const out = await agent;
+  assert.ok(out.onChain, "finished on-chain");
+  assert.equal(out.result, chess.RESULT.WHITE_WINS);
+  assert.equal(out.reason, chess.REASON.TIMEOUT);
+  g = await c.arena.gameOf(opp.g.gameId);
+  assert.equal(Number(g.state), 3, "settled at once: the agent accepted the history by playing on");
+});
+
+test("an opponent who anchors an older position is contested by the agent and forfeits", async () => {
+  const agent = playGame({ ...agentOpts, relay: relayUrl, config: cfg, signer: player(5) });
+  const dave = player(6);
+  const opp = await handOpponent(dave, BULLET);
+  await opp.waitTurn(2);
+  await opp.move();
+  const sigs2 = { last: opp.g.headSigs[2], prev: opp.g.headSigs[1] };
+  const transcript2 = P.transcriptHex(opp.g.plies.slice(0, 2));
+  await opp.waitTurn(4);
+  await opp.move(); // black signs and sends ply 4...
+  await opp.waitTurn(6);
+  // ...then puts ply 2 on-chain as if ply 4 never happened
+  const s = opp.g;
+  const data = P.anchorCalldata({ setup: s.setup, sigWhite: s.setupSigs.white, sigBlack: s.setupSigs.black, transcript: transcript2, sigLast: sigs2.last, sigPrev: sigs2.prev });
+  await dave.send(cfg.arena, data);
+  opp.close();
+  const out = await agent;
+  assert.ok(out.onChain);
+  assert.equal(out.result, chess.RESULT.WHITE_WINS);
+  assert.equal(out.reason, chess.REASON.FORFEIT, "black forfeits for its own conflicting signature");
+  const g = await c.arena.gameOf(s.gameId);
+  assert.equal(Number(g.state), 3);
+});
+
+test("the dispute relay sends only signed moves, contests, timeout claims and finalizations", async () => {
+  const gid = "0x" + "11".repeat(32);
+  const post = (calldata) => fetch(`${relayUrl}/api/chain`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata }) });
+  let r = await post(P.moveCalldata(gid, 12 | (28 << 6)));
+  assert.equal(r.status, 400, "a move without the player's signature is refused");
+  assert.match((await r.json()).error, /signature/);
+  r = await post(P.resignCalldata(gid));
+  assert.equal(r.status, 400, "resign is never relayed");
+  r = await post(P.claimTimeoutCalldata(gid));
+  assert.equal(r.status, 422, "a call the chain would refuse costs nothing");
+  const conf = await (await fetch(`${relayUrl}/api/config`)).json();
+  assert.equal(conf.chainRelay, true);
+});
+
+test("the dispute relay sends one call per game at a time: repeats are re-checked, not sent twice", async () => {
+  const carol = player(5);
+  const dave = player(6);
+  const setup = {
+    white: carol.address, black: dave.address,
+    whiteSession: P.newSessionKey().address, blackSession: P.newSessionKey().address,
+    baseSeconds: 60, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0,
+    createdAt: await chainNow(), nonce: P.randomNonce(),
+  };
+  const sigWhite = await carol.signSetup(setup, cfg.chainId, cfg.arena);
+  const sigBlack = await dave.signSetup(setup, cfg.chainId, cfg.arena);
+  await dave.send(cfg.arena, P.anchorCalldata({ setup, sigWhite, sigBlack, transcript: "0x" }));
+  const gid = P.gameIdOf(setup, cfg.chainId, cfg.arena);
+  await warp(61); // white never moved: the timeout is claimable
+  const relayer = new Wallet(KEYS[4]).address;
+  const nonce = async () => Number(await provider.send("eth_getTransactionCount", [relayer, "latest"])); // uncached
+  const before = await nonce();
+  const post = () => fetch(`${relayUrl}/api/chain`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata: P.claimTimeoutCalldata(gid) }) });
+  const statuses = (await Promise.all([post(), post(), post()])).map((r) => r.status).sort();
+  assert.deepEqual(statuses, [200, 422, 422], "the repeats were checked against the new state");
+  assert.equal(await nonce(), before + 1, "one transaction for three requests");
+  assert.equal(Number((await c.arena.gameOf(gid)).state), 2, "the claim landed once");
+});
+
+// ---------------------------------------------------------------- paid services and relay hygiene
+
+const b64json = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+
+/// A finished rated game between carol (white) and dave (black): black resigned after 1. e4 e5.
+async function resignedGame() {
+  const carol = player(5);
+  const dave = player(6);
+  const [ws, bs] = [P.newSessionKey(), P.newSessionKey()];
+  const setup = {
+    white: carol.address, black: dave.address, whiteSession: ws.address, blackSession: bs.address,
+    baseSeconds: 60, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0,
+    createdAt: await chainNow(), nonce: P.randomNonce(),
+  };
+  const W = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 0, sessionKey: ws });
+  const B = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 1, sessionKey: bs });
+  const sw = await carol.signSetup(setup, cfg.chainId, cfg.arena);
+  const sb = await dave.signSetup(setup, cfg.chainId, cfg.arena);
+  for (const g of [W, B]) {
+    g.addSetupSignature(0, sw);
+    g.addSetupSignature(1, sb);
+  }
+  let t = 1000;
+  for (const uci of ["e2e4", "e7e5"]) {
+    const mover = W.turn === 0 ? W : B;
+    const other = mover === W ? B : W;
+    mover.start(t);
+    other.start(t);
+    t += 300;
+    const msg = await mover.makeMove(chess.fromUCI(mover.position, uci), t);
+    other.receiveMove(msg, t + 10);
+  }
+  W.receiveResult(await B.signResult(chess.RESULT.WHITE_WINS, chess.REASON.RESIGN), 1);
+  assert.ok(W.settleable);
+  return { W, B, setup };
+}
+
+test("one x402 authorization buys one review: a concurrent copy gets a 402", async () => {
+  const gid = [...relay.games.keys()][0];
+  const url = `${relayUrl}/x402/review/${gid}`;
+  const first = await fetch(url);
+  assert.equal(first.status, 402);
+  const pr = JSON.parse(Buffer.from(first.headers.get("payment-required"), "base64").toString());
+  const payload = await signExactPayment(new Wallet(KEYS[2]), pr, undefined, await chainNow());
+  const merchant = new Wallet(KEYS[4]).address;
+  const before = await usd.balanceOf(merchant);
+  const headers = { "PAYMENT-SIGNATURE": b64json(payload) };
+  const statuses = (await Promise.all([fetch(url, { headers }), fetch(url, { headers })])).map((r) => r.status).sort();
+  assert.deepEqual(statuses, [200, 402], "the copy is refused");
+  assert.equal((await usd.balanceOf(merchant)) - before, 10n ** 16n, "paid once");
+  const again = await fetch(url, { headers });
+  assert.equal(again.status, 402, "a spent authorization buys nothing more");
+});
+
+test("two paid settlements of one game: one settles, the other payer is refunded", async () => {
+  const { W } = await resignedGame();
+  const calldata = W.settleCalldata();
+  const url = `${relayUrl}/x402/settle`;
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata }) };
+  const payers = [new Wallet(KEYS[1]), new Wallet(KEYS[2])];
+  const before = await Promise.all(payers.map((p) => usd.balanceOf(p.address)));
+  const results = await Promise.all(payers.map((p) => x402Fetch(url, init, async (pr) => signExactPayment(p, pr, undefined, await chainNow()))));
+  const statuses = results.map((r) => r.response.status).sort();
+  assert.deepEqual(statuses, [200, 409], "one settlement, one refusal");
+  const refused = results.find((r) => r.response.status === 409);
+  const body = await refused.response.json();
+  assert.match(body.error, /refunded/);
+  assert.ok(body.refund, "refund transaction");
+  const after = await Promise.all(payers.map((p) => usd.balanceOf(p.address)));
+  const spent = before.map((b, i) => b - after[i]).sort();
+  assert.deepEqual(spent, [0n, 2n * 10n ** 16n], "the refused payer got the payment back");
+  assert.equal(Number((await c.arena.gameOf(W.gameId)).state), 3, "settled once");
+});
+
+test("the relay refuses unsigned or forged offers and lobby seeks carry no name", async () => {
+  const { W, setup } = await resignedGame();
+  await fetch(`${relayUrl}/api/games`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ setup }) });
+  const post = (m) => fetch(`${relayUrl}/api/games/${W.gameId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(m) });
+  assert.equal((await post({ type: "offer", what: "draw", side: 0 })).status, 400, "unsigned offer refused");
+  const offer = await W.signOffer("draw");
+  assert.equal((await post({ ...offer, side: 1 })).status, 400, "an offer signed by the other side refused");
+  assert.equal((await post({ ...offer, ply: 0 })).status, 400, "a signature for another ply refused");
+  assert.equal((await post(offer)).status, 400, "an offer for a ply the relay has not reached refused");
+  // the same player's session key, at the position the relay holds (no moves yet): accepted
+  const atStart = new GameSession({ setup, chainId: cfg.chainId, arena: cfg.arena, me: 0, sessionKey: W.sessionKey });
+  assert.equal((await post(await atStart.signOffer("draw"))).status, 201, "a genuine offer is relayed");
+  const seek = await fetch(`${relayUrl}/api/seeks`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: setup.white, session: setup.whiteSession, base: 60, inc: 0, mode: 0, handle: "carol" }) });
+  assert.equal(seek.status, 201);
+  const { seeks } = await (await fetch(`${relayUrl}/api/lobby`)).json();
+  assert.ok(seeks.length && seeks.every((x) => !("handle" in x)), "no handle next to a wallet in the lobby");
+});
+
+test("arena views return Agent ID token ids and no wallets", async () => {
+  const [id] = await c.arena.recent(0, 1);
+  const g = await c.arena.gameOf(id);
+  assert.ok(g.whiteId > 0n && g.blackId > 0n);
+  const fields = Object.keys(g.toObject());
+  assert.ok(!fields.some((f) => /^(white|black)(Session)?$/.test(f)), "no address fields: " + fields.join(","));
+});

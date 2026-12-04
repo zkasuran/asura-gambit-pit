@@ -1,0 +1,18 @@
+{
+  "name": "asura-gambit-pit-agent",
+  "private": true,
+  "type": "module",
+  "description": "Reference agents for Asura Gambit Pit: player, gambit generator, relay with x402 services.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "relay": "node relay.js",
+    "player": "node player.js",
+    "generator": "node generator.js"
+  },
+  "dependencies": {
+    "ethers": "6.15.0"
+  }
+}

@@ -5,6 +5,7 @@ import {AgentChessLadder} from "../src/AgentChessLadder.sol";
 import {IAgentId} from "../src/IAgentId.sol";
 import {IMateVerifier} from "../src/IMateVerifier.sol";
 import {MateVerifierV1} from "../src/MateVerifierV1.sol";
+import {ChessEngine} from "../src/ChessEngine.sol";
 import {MockAgentId} from "./MockAgentId.sol";
 import {Puzzles} from "../script/Puzzles.sol";
 import {Vm} from "./Vm.sol";
@@ -80,6 +81,27 @@ contract AgentChessLadderTest {
         (uint64 solved, uint64 streak,,) = lad.records(holder);
         require(solved == 2, "solved2");
         require(streak == 2, "streak2");
+    }
+
+    /// The full rules engine is a drop-in verifier for the ladder (setVerifier), with castling
+    /// and en passant support that MateVerifierV1 lacks.
+    function testChessEngineAsLadderVerifier() public {
+        ChessEngine engine = new ChessEngine();
+        lad.setVerifier(IMateVerifier(address(engine)));
+        Puzzles.P[] memory ps = Puzzles.all();
+        vm.startPrank(holder);
+        for (uint256 i = 0; i < ps.length; i++) {
+            lad.solve(i + 1, ps[i].solFrom, ps[i].solTo, ps[i].solPromo);
+        }
+        vm.stopPrank();
+        (uint64 solved,,,) = lad.records(holder);
+        require(solved == ps.length, "all solved with the engine");
+        // a fresh holder with a legal move that is not mate is refused
+        address second = address(0xC0FFEE);
+        aid.mint(second);
+        vm.prank(second);
+        vm.expectRevert(AgentChessLadder.WrongSolution.selector);
+        lad.solve(1, 0, 1, 0);
     }
 
     function testEveryCuratedPuzzleSolves() public {
