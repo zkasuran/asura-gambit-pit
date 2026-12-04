@@ -7,6 +7,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,8 +27,19 @@ import * as chess from "../../web/lib/chess.js";
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const OUT = join(HERE, "..", "..", "contracts", "out");
 const ANVIL = process.env.ANVIL || "anvil";
-const PORT = 8600 + Math.floor(Math.random() * 300);
-const RPC = `http://127.0.0.1:${PORT}`;
+let RPC; // set in before(), on a port the OS reports free
+
+/// A free local port: bind port 0, read the port the OS chose, release it for Anvil.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
 // Anvil's public test keys (zero value, universally known)
 const KEYS = [
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
@@ -75,7 +87,9 @@ async function warp(seconds) {
 }
 
 before(async () => {
-  anvil = spawn(ANVIL, ["--port", String(PORT), "--silent", "--chain-id", "31337"], { stdio: "ignore" });
+  const port = await freePort();
+  RPC = `http://127.0.0.1:${port}`;
+  anvil = spawn(ANVIL, ["--port", String(port), "--silent", "--chain-id", "31337"], { stdio: "ignore" });
   provider = new JsonRpcProvider(RPC, undefined, { pollingInterval: 50 });
   for (let i = 0; i < 100; i++) {
     try {
@@ -361,4 +375,28 @@ test("the dispute relay sends only signed moves, contests, timeout claims and fi
   assert.equal(r.status, 422, "a call the chain would refuse costs nothing");
   const conf = await (await fetch(`${relayUrl}/api/config`)).json();
   assert.equal(conf.chainRelay, true);
+});
+
+test("the dispute relay sends one call per game at a time: repeats are re-checked, not sent twice", async () => {
+  const carol = player(5);
+  const dave = player(6);
+  const setup = {
+    white: carol.address, black: dave.address,
+    whiteSession: P.newSessionKey().address, blackSession: P.newSessionKey().address,
+    baseSeconds: 60, incrementSeconds: 0, mode: 0, rated: true, arenaId: 0, gambitId: 0,
+    createdAt: await chainNow(), nonce: P.randomNonce(),
+  };
+  const sigWhite = await carol.signSetup(setup, cfg.chainId, cfg.arena);
+  const sigBlack = await dave.signSetup(setup, cfg.chainId, cfg.arena);
+  await dave.send(cfg.arena, P.anchorCalldata({ setup, sigWhite, sigBlack, transcript: "0x" }));
+  const gid = P.gameIdOf(setup, cfg.chainId, cfg.arena);
+  await warp(61); // white never moved: the timeout is claimable
+  const relayer = new Wallet(KEYS[4]).address;
+  const nonce = async () => Number(await provider.send("eth_getTransactionCount", [relayer, "latest"])); // uncached
+  const before = await nonce();
+  const post = () => fetch(`${relayUrl}/api/chain`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ calldata: P.claimTimeoutCalldata(gid) }) });
+  const statuses = (await Promise.all([post(), post(), post()])).map((r) => r.status).sort();
+  assert.deepEqual(statuses, [200, 422, 422], "the repeats were checked against the new state");
+  assert.equal(await nonce(), before + 1, "one transaction for three requests");
+  assert.equal(Number((await c.arena.gameOf(gid)).state), 2, "the claim landed once");
 });

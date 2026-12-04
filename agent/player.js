@@ -326,7 +326,8 @@ async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, hi
   };
   const deadline = Date.now() + (o.chainTimeoutMs ?? 12 * 3600 * 1000);
   const poll = o.chainPollMs ?? (g.live ? 1000 : 30000);
-  let anchored = null;
+  let anchored; // the anchored transcript, null when it could not be read (then no contest)
+  let noContest = false; // set once the chain refused our contest: play on instead
   let told = false;
   for (;;) {
     const chain = D.gameFromChain(await reader.gameOf(g.gameId));
@@ -339,9 +340,9 @@ async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, hi
       told = true;
       log(`the game is on-chain (anchored by ${chain.anchorer === side + 1 ? "us" : "the opponent"} at ply ${chain.anchoredPlies}); following it there`);
     }
-    if (anchored === null) anchored = await anchoredTranscript(reader, provider, g, chain);
+    if (anchored === undefined) anchored = await anchoredTranscript(reader, provider, g, chain).catch(() => null);
     const now = await chainNow(provider);
-    const conflict = chain.anchorer === 2 - side ? D.findConflict(g, anchored, 1 - side) : null;
+    const conflict = anchored && !noContest && chain.anchorer === 2 - side ? D.findConflict(g, anchored, 1 - side) : null;
     const step = D.plan(chain, side, now, conflict);
     try {
       if (step.kind === "contest") {
@@ -370,6 +371,7 @@ async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, hi
     } catch (e) {
       // the state moved under us (an opponent's move or a claim landed first): read it again
       log(`on-chain ${step.kind} refused: ${e.shortMessage || e.message}`);
+      if (step.kind === "contest") noContest = true;
     }
     if (Date.now() > deadline) {
       save();

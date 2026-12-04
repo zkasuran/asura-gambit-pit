@@ -359,6 +359,27 @@ export function createRelay(opts) {
   // anyone, even when its own key is also a player. resign and claimDraw are never relayed.
   const relayable = new Map(["move", "contest", "claimTimeout", "finalize"].map((n) => [arenaIface.getFunction(n).selector, n]));
   const relayedPerGame = new Map();
+  const gameLocks = new Map(); // gameId -> { tail, waiting }: one relayed call per game at a time
+
+  /// Run fn for a game after the previous call for that game was mined, so a repeated or
+  /// concurrent request is re-checked against the new state instead of sent twice.
+  async function withGameLock(gameId, fn) {
+    const lock = gameLocks.get(gameId) || { tail: Promise.resolve(), waiting: 0 };
+    if (lock.waiting >= 4) throw bad("too many calls queued for this game", 429);
+    lock.waiting += 1;
+    gameLocks.set(gameId, lock);
+    const prev = lock.tail;
+    let release;
+    lock.tail = new Promise((r) => (release = r));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      lock.waiting -= 1;
+      release();
+      if (lock.waiting === 0) gameLocks.delete(gameId);
+    }
+  }
 
   async function relayChainCall(b) {
     if (!relayer || !provider) throw bad("this relay does not send transactions", 503);
@@ -375,21 +396,24 @@ export function createRelay(opts) {
     }
     if (name === "move" && args[2] === "0x") throw bad("an on-chain move needs the player's signature");
     const gameId = String(args[0]).toLowerCase();
-    const n = relayedPerGame.get(gameId) || 0;
-    if (n >= (opts.maxRelayedPerGame || 400)) throw bad("relay limit reached for this game", 429);
-    try {
-      await provider.call({ to: cfg.arena, data, from: relayerAddress });
-    } catch (e) {
-      throw bad("the call would revert on-chain: " + (e.shortMessage || e.message), 422);
-    }
-    relayedPerGame.set(gameId, n + 1);
-    if (relayedPerGame.size > 5000) relayedPerGame.delete(relayedPerGame.keys().next().value);
-    const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
-    try {
-      await tx.wait();
-    } catch {
-      throw bad(`the transaction reverted: ${tx.hash}`, 409);
-    }
+    const tx = await withGameLock(gameId, async () => {
+      const n = relayedPerGame.get(gameId) || 0;
+      if (n >= (opts.maxRelayedPerGame || 400)) throw bad("relay limit reached for this game", 429);
+      try {
+        await provider.call({ to: cfg.arena, data, from: relayerAddress });
+      } catch (e) {
+        throw bad("the call would revert on-chain: " + (e.shortMessage || e.message), 422);
+      }
+      relayedPerGame.set(gameId, n + 1);
+      if (relayedPerGame.size > 5000) relayedPerGame.delete(relayedPerGame.keys().next().value);
+      const sent = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
+      try {
+        await sent.wait();
+      } catch {
+        throw bad(`the transaction reverted: ${sent.hash}`, 409);
+      }
+      return sent;
+    });
     const room = games.get(gameId);
     if (room) {
       const m = { type: "chain", what: name.toLowerCase(), tx: tx.hash, at: Date.now() };
@@ -488,7 +512,7 @@ export function createRelay(opts) {
         return json(res, 200, { ...roomSummary(room), log: room.log });
       }
       if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, postMessage(m[1], await body(req)));
-      if (p === "/api/chain" && req.method === "POST") return json(res, 200, await relayChainCall(await body(req)));
+      if (p === "/api/chain" && req.method === "POST") return json(res, 200, await relayChainCall(await body(req, 160 * 1024)));
       if (p === "/rpc" && req.method === "POST") {
         if (!upstreamRpc || upstreamRpc.startsWith("/")) return json(res, 503, { error: "no upstream rpc" });
         const b = await body(req, 256 * 1024);

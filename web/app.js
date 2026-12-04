@@ -741,7 +741,7 @@ class LobbyGame {
       }
       if (g.state === D.STATE.SETTLED) return this.chainDone(g);
       this.pendingPos = null;
-      const conflict = this.anchored && g.anchorer === 2 - this.me ? D.findConflict(this.session, this.anchored.transcript, 1 - this.me) : null;
+      const conflict = this.anchored && !this.noContest && g.anchorer === 2 - this.me ? D.findConflict(this.session, this.anchored.transcript, 1 - this.me) : null;
       const step = D.plan(g, this.me, this.chainAt, conflict);
       this.chainPlan = step;
       // a refused call means the state moved first (a move or a claim landed): the next step reads it
@@ -750,7 +750,10 @@ class LobbyGame {
       });
       if (step.kind === "contest") {
         setBanner("Your opponent put an older position on-chain, which conflicts with a move they signed. Contest sent: they forfeit the game.", "warn");
-        await send(P.contestCalldata(gid, this.anchored.transcript, step.ply, step.head, step.sig));
+        await this.relayCall(P.contestCalldata(gid, this.anchored.transcript, step.ply, step.head, step.sig)).catch((e) => {
+          if (e.status !== 422 && e.status !== 409) throw e;
+          this.noContest = true; // the chain refused it: play on instead
+        });
       } else if (step.kind === "claimTimeout") {
         setBanner("Your opponent ran out of time on-chain. Claiming the game.");
         await send(P.claimTimeoutCalldata(gid));
