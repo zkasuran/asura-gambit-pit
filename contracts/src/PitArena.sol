@@ -257,10 +257,13 @@ contract PitArena {
         return ecrecover(digest, v, r, s);
     }
 
-    /// @dev An ECDSA signature by the wallet. Agentic Wallets sign as EOAs, and a signature is
-    ///      fixed once given: no contract can withdraw it later.
-    function _walletSigned(address wallet, bytes32 digest, bytes calldata sig) internal pure returns (bool) {
-        return _recover(digest, sig) == wallet;
+    /// @dev The wallet signed the setup itself (an ECDSA signature: Agentic Wallets sign as EOAs,
+    ///      and a signature is fixed once given), or its agent signed it under the wallet's Agent pass,
+    ///      which spends one game of the pass.
+    function _setupSigned(Setup calldata s, address wallet, bytes32 gameId, bytes calldata sig) internal {
+        address a = _recover(gameId, sig);
+        if (a == address(0)) revert BadSignature();
+        if (a != wallet) league.usePass(wallet, a, s.mode, s.baseSeconds, s.incrementSeconds, s.createdAt, gameId);
     }
 
     /// @dev Session key or the wallet itself.
@@ -277,8 +280,9 @@ contract PitArena {
 
     function _checkSetup(Setup calldata s, bytes32 gameId, bytes calldata sigW, bytes calldata sigB, bool fresh)
         internal
-        view
     {
+        // a game already on-chain was checked when it came on-chain, and its id is this setup's digest
+        if (!fresh) return;
         if (
             s.white == address(0) || s.black == address(0) || s.white == s.black || s.whiteSession == address(0)
                 || s.blackSession == address(0) || s.whiteSession == s.blackSession || s.whiteSession == s.black
@@ -293,9 +297,9 @@ contract PitArena {
         }
         if (s.createdAt > block.timestamp + 5 minutes) revert BadSetup();
         uint256 window = s.mode == LIVE ? LIVE_WINDOW : DAILY_WINDOW;
-        // a game already on-chain may still be ended by agreement after the off-chain window
-        if (fresh && block.timestamp > uint256(s.createdAt) + window) revert Expired();
-        if (!_walletSigned(s.white, gameId, sigW) || !_walletSigned(s.black, gameId, sigB)) revert BadSignature();
+        if (block.timestamp > uint256(s.createdAt) + window) revert Expired();
+        _setupSigned(s, s.white, gameId, sigW);
+        _setupSigned(s, s.black, gameId, sigB);
     }
 
     /// @dev The gambit credited to a thematic game and the gambiting side: only when the game

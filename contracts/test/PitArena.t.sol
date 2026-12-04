@@ -220,7 +220,8 @@ contract PitArenaTest {
         try arena.settle(s, sw, forged, t, 1, 2, rw, rb) {
             revert("forged setup accepted");
         } catch (bytes memory err) {
-            _expectError(err, PitArena.BadSignature.selector);
+            // carol is neither bob's wallet nor an agent bob granted a pass to
+            _expectError(err, PitLeague.NoPass.selector);
         }
     }
 
@@ -912,7 +913,8 @@ contract PitArenaTest {
         try arena.settle(s, sw, sb, t, 3, 8, rw, rb) {
             revert("ERC-1271 setup signature accepted");
         } catch (bytes memory err) {
-            _expectError(err, PitArena.BadSignature.selector);
+            // the key behind the contract wallet is not the wallet, and the wallet granted no pass
+            _expectError(err, PitLeague.NoPass.selector);
         }
     }
 
@@ -1248,5 +1250,167 @@ contract PitArenaTest {
         uint64 a = league.createArena("King's Gambit Friday", now_, now_ + 1 hours, 180, 2, k);
         vm.stopPrank();
         require(league.arenaOf(a).gambitId == k, "arena with a published gambit");
+    }
+
+    // ------------------------------------------------------------------ Agent pass
+
+    uint256 internal constant AK = 0xA6E47; // white's agent key
+    uint256 internal constant AK2 = 0xA6E472; // a second agent key
+
+    function _grant(address who, uint256 agentKey, uint32 games, uint64 forSeconds, uint8 categories) internal {
+        vm.prank(who);
+        league.grantPass(vm.addr(agentKey), games, uint64(block.timestamp) + forSeconds, categories, keccak256("cfg"));
+    }
+
+    /// White's agent signs the setup in white's name. One game of the pass is spent.
+    function _agentGame(uint256 agentKey, uint32 base, uint32 inc) internal returns (PitArena.Setup memory s, bool ok, bytes4 err) {
+        s = _setup(base, inc, 0);
+        bytes memory t = _transcript(_scholar(), base, inc);
+        bytes32 id = arena.gameIdOf(s);
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 1, 1, true, true);
+        try arena.settle(s, _sig(agentKey, id), _sig(BK, id), t, 1, 1, rw, rb) {
+            ok = true;
+        } catch (bytes memory e) {
+            err = bytes4(e);
+        }
+    }
+
+    function testAgentPlaysUnderAPassWithoutTheWalletSigning() public {
+        _grant(white, AK, 2, 7 days, 31);
+        require(league.playerCount() == 1, "the grant joins the pit");
+        (PitArena.Setup memory s, bool ok,) = _agentGame(AK, 180, 2);
+        require(ok, "settled with the agent's setup signature");
+        PitArena.Game memory g = _state(s);
+        require(g.state == 3 && g.result == 1 && _rating(white, 1) == 1520, "rated like any game");
+        PitLeague.Pass memory p = league.passOfId(league.tokenOf(white));
+        require(p.games == 1 && p.used == 1 && p.agent == vm.addr(AK) && p.config == keccak256("cfg"), "one game spent");
+    }
+
+    function testASpentPassIsAHardStop() public {
+        _grant(white, AK, 1, 7 days, 31);
+        (, bool ok,) = _agentGame(AK, 180, 2);
+        require(ok, "first game");
+        (, bool ok2, bytes4 err) = _agentGame(AK, 180, 2);
+        require(!ok2 && err == PitLeague.NoPass.selector, "no game left");
+        // the wallet itself can still play: the pass limits the agent, not the holder
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes memory t = _transcript(_scholar(), 180, 2);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 1, 1, true, true);
+        arena.settle(s, sw, sb, t, 1, 1, rw, rb);
+    }
+
+    function testAPassOnlyCoversItsTimeCategories() public {
+        _grant(white, AK, 5, 7 days, uint8(1 << 1)); // blitz only
+        (, bool ok, bytes4 err) = _agentGame(AK, 60, 0); // 1+0 is bullet
+        require(!ok && err == PitLeague.NoPass.selector, "bullet refused");
+        (, bool ok2,) = _agentGame(AK, 180, 2); // 3+2 is blitz
+        require(ok2, "blitz accepted");
+    }
+
+    function testAGameCreatedBeforeTheEndStillSettles() public {
+        _grant(white, AK, 5, 7 days, 31);
+        // the game is created, then the holder ends the pass, then the game is settled
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes memory t = _transcript(_scholar(), 180, 2);
+        bytes32 id = arena.gameIdOf(s);
+        vm.warp(block.timestamp + 10 minutes);
+        vm.prank(white);
+        league.endPass();
+        vm.warp(block.timestamp + 10 minutes);
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 2, 2, true, true);
+        arena.settle(s, _sig(AK, id), _sig(BK, id), t, 2, 2, rw, rb); // white resigned: black's win counts
+        require(_state(s).state == 3 && _rating(black, 1) == 1520, "the opponent keeps its win");
+        // a game created after the end is refused
+        (, bool ok, bytes4 err) = _agentGame(AK, 180, 2);
+        require(!ok && err == PitLeague.NoPass.selector, "no new game after the end");
+    }
+
+    function testAPassStopsAtItsExpiry() public {
+        _grant(white, AK, 5, 1 days, 31);
+        PitArena.Setup memory early = _setup(180, 2, 0); // created inside the pass
+        vm.warp(block.timestamp + 2 days);
+        (, bool ok, bytes4 err) = _agentGame(AK, 180, 2); // created after the expiry
+        require(!ok && err == PitLeague.NoPass.selector, "expired");
+        bytes memory t = _transcript(_scholar(), 180, 2);
+        bytes32 id = arena.gameIdOf(early);
+        (bytes memory rw, bytes memory rb) = _resultSigs(early, t, 1, 1, true, true);
+        arena.settle(early, _sig(AK, id), _sig(BK, id), t, 1, 1, rw, rb);
+        require(_state(early).state == 3, "a game created before the expiry settles after it");
+    }
+
+    function testAReplacedAgentKeepsGamesItAlreadyStarted() public {
+        _grant(white, AK, 3, 7 days, 31);
+        PitArena.Setup memory s = _setup(180, 2, 0); // created by the first agent
+        bytes memory t = _transcript(_scholar(), 180, 2);
+        bytes32 id = arena.gameIdOf(s);
+        vm.warp(block.timestamp + 5 minutes);
+        _grant(white, AK2, 10, 7 days, 31);
+        arena.settle(s, _sig(AK, id), _sig(BK, id), t, 1, 1, (_sigPair(s, t)), _sigPairB(s, t));
+        require(_state(s).state == 3, "the earlier agent's game counts");
+        require(league.passOfId(league.tokenOf(white)).games == 10, "without spending the new pass");
+        (, bool ok, bytes4 err) = _agentGame(AK, 180, 2);
+        require(!ok && err == PitLeague.NoPass.selector, "the replaced agent starts no new game");
+        (, bool ok2,) = _agentGame(AK2, 180, 2);
+        require(ok2 && league.passOfId(league.tokenOf(white)).games == 9, "the new agent plays");
+    }
+
+    function _sigPair(PitArena.Setup memory s, bytes memory t) internal view returns (bytes memory rw) {
+        (rw,) = _resultSigs(s, t, 1, 1, true, true);
+    }
+
+    function _sigPairB(PitArena.Setup memory s, bytes memory t) internal view returns (bytes memory rb) {
+        (, rb) = _resultSigs(s, t, 1, 1, true, true);
+    }
+
+    function testAnAnchoredGameSpendsThePassOnce() public {
+        _grant(white, AK, 3, 7 days, 31);
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes memory t = _transcript(_prefix(_scholar(), 2), 180, 2);
+        bytes32 id = arena.gameIdOf(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t);
+        vm.prank(black);
+        arena.anchor(s, _sig(AK, id), _sig(BK, id), t, last, prev, false);
+        require(league.passOfId(league.tokenOf(white)).games == 2, "spent on the way on-chain");
+        // the players agree a draw: settling the anchored game spends nothing more
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
+        arena.settle(s, _sig(AK, id), _sig(BK, id), t, 3, 8, rw, rb);
+        require(_state(s).state == 3 && league.passOfId(league.tokenOf(white)).games == 2, "once per game");
+    }
+
+    function testGrantPassRefusesBadTerms() public {
+        uint64 t0 = uint64(block.timestamp);
+        address a = vm.addr(AK);
+        vm.startPrank(white);
+        bytes4[9] memory errs;
+        try league.grantPass(address(0), 5, t0 + 1 days, 31, 0) { } catch (bytes memory e) { errs[0] = bytes4(e); }
+        try league.grantPass(white, 5, t0 + 1 days, 31, 0) { } catch (bytes memory e) { errs[1] = bytes4(e); }
+        try league.grantPass(a, 0, t0 + 1 days, 31, 0) { } catch (bytes memory e) { errs[2] = bytes4(e); }
+        try league.grantPass(a, 1001, t0 + 1 days, 31, 0) { } catch (bytes memory e) { errs[3] = bytes4(e); }
+        try league.grantPass(a, 5, t0 + 1 days, 0, 0) { } catch (bytes memory e) { errs[4] = bytes4(e); }
+        try league.grantPass(a, 5, t0 + 1 days, 32, 0) { } catch (bytes memory e) { errs[5] = bytes4(e); }
+        try league.grantPass(a, 5, t0, 31, 0) { } catch (bytes memory e) { errs[6] = bytes4(e); }
+        try league.grantPass(a, 5, t0 + 91 days, 31, 0) { } catch (bytes memory e) { errs[7] = bytes4(e); }
+        vm.stopPrank();
+        for (uint256 i; i < 8; ++i) require(errs[i] == PitLeague.BadPass.selector, "bad terms refused");
+        vm.prank(stranger);
+        try league.grantPass(a, 5, t0 + 1 days, 31, 0) { } catch (bytes memory e) { errs[8] = bytes4(e); }
+        require(errs[8] == PitLeague.NoAgentId.selector, "a pass needs an Agent ID");
+    }
+
+    function testOnlyTheArenaSpendsAPass() public {
+        _grant(white, AK, 5, 7 days, 31);
+        try league.usePass(white, vm.addr(AK), 0, 180, 2, uint64(block.timestamp), bytes32(0)) {
+            revert("spent by a stranger");
+        } catch (bytes memory e) {
+            _expectError(e, PitLeague.NotBound.selector);
+        }
+        vm.prank(white);
+        league.endPass();
+        vm.prank(white);
+        try league.endPass() { } catch (bytes memory e) {
+            // ending twice is harmless: the pass is already over
+            revert("second end refused");
+        }
     }
 }
