@@ -326,18 +326,18 @@ contract PitArenaTest {
 
         vm.warp(block.timestamp + 5);
         vm.prank(white);
-        arena.move(id, sm[4]); // Qh5, from the wallet: accepts the anchored history
+        arena.move(id, sm[4], ""); // Qh5, from the wallet: accepts the anchored history
         require(_state(s).accepted, "white accepted");
         vm.warp(block.timestamp + 3);
         vm.prank(vm.addr(BS));
-        arena.move(id, sm[5]); // Nf6, from black's session key
-        try arena.move(id, sm[6]) {
+        arena.move(id, sm[5], ""); // Nf6, from black's session key
+        try arena.move(id, sm[6], "") {
             revert("outsider moved");
         } catch (bytes memory err) {
             _expectError(err, PitArena.NotYourTurn.selector);
         }
         vm.prank(white);
-        arena.move(id, sm[6]); // Qxf7#
+        arena.move(id, sm[6], ""); // Qxf7#
         PitArena.Game memory g = _state(s);
         require(g.state == 3 && g.result == 1 && g.reason == 1 && g.plies == 7, "mated on-chain");
         // the on-chain head continues the off-chain hash chain. Both clocks were 182000 ms at
@@ -359,7 +359,7 @@ contract PitArenaTest {
         arena.anchor(s, sw, sb, t, last, prev, false);
         bytes32 id = arena.gameIdOf(s);
         vm.prank(white);
-        try arena.move(id, _mv(3, 59)) {
+        try arena.move(id, _mv(3, 59), "") {
             revert("queen jumped");
         } catch (bytes memory err) {
             _expectError(err, ChessEngine.IllegalMove.selector);
@@ -482,7 +482,7 @@ contract PitArenaTest {
         arena.anchor(s, sw, sb, t3, last, prev, false);
         bytes32 id = arena.gameIdOf(s);
         vm.prank(black);
-        arena.move(id, sm[3]); // black plays on instead of contesting
+        arena.move(id, sm[3], ""); // black plays on instead of contesting
         bytes32 h5 = arena.headOf(id, t5, 5);
         try arena.contest(id, t3, 5, h5, _sig(WS, arena.headDigest(id, 5, h5))) {
             revert("contest after acceptance");
@@ -503,7 +503,7 @@ contract PitArenaTest {
         bytes32 id = arena.gameIdOf(s);
         vm.warp(block.timestamp + 23 hours);
         vm.prank(white);
-        arena.move(id, _mv(5, 26)); // on time
+        arena.move(id, _mv(5, 26), ""); // on time
         vm.warp(block.timestamp + 1 days + 1);
         arena.claimTimeout(id); // black let a day pass; black is the anchorer, so final at once
         PitArena.Game memory g = _state(s);
@@ -671,5 +671,213 @@ contract PitArenaTest {
         } catch (bytes memory err) {
             _expectError(err, PitLeague.BadCard.selector);
         }
+    }
+
+    // ------------------------------------------------------------------ disputes and farming (review fixes)
+
+    function _moveSig(uint256 key, bytes32 id, uint16 ply, uint16 mv) internal view returns (bytes memory) {
+        bytes32 structHash = keccak256(abi.encode(arena.MOVE_TYPEHASH(), id, ply, mv));
+        return _sig(key, keccak256(abi.encodePacked("\x19\x01", arena.DOMAIN_SEPARATOR(), structHash)));
+    }
+
+    /// Black anchors right after its own move, with white at 57 s. White's on-chain clock starts at
+    /// the grace instead, and white's session key answers through a relay: no gas, no wallet.
+    function testAnchorAfterOwnMoveCannotWinOnTime() public {
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        bytes32 id = arena.gameIdOf(s);
+        uint16[] memory sm = _scholar();
+        bytes memory t6 = _transcript(_prefix(sm, 6), 60, 0); // white to move, 57 s signed, Qxf7# on
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t6);
+        vm.prank(black);
+        arena.anchor(s, sw, sb, t6, last, prev, false);
+        PitArena.Game memory g = _state(s);
+        require(g.clockWhite == arena.ANCHOR_GRACE_MS(), "white gets the grace");
+        require(g.clockBlack == 57000, "the anchorer keeps its own clock");
+
+        vm.warp(block.timestamp + 58); // past white's signed 57 s, inside the grace
+        try arena.claimTimeout(id) {
+            revert("flagged inside the grace");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.NotFlagged.selector);
+        }
+        vm.prank(stranger); // the relay pays the gas
+        arena.move(id, sm[6], _moveSig(WS, id, 7, sm[6]));
+        g = _state(s);
+        require(g.state == 3 && g.result == 1 && g.reason == 1 && g.plies == 7, "white mates and it is final");
+    }
+
+    /// The grace covers only a player who did not choose to go on-chain.
+    function testAnchoringOnYourOwnTurnBuysNoTime() public {
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        bytes memory t5 = _transcript(_prefix(_scholar(), 5), 60, 0); // black to move, 58 s signed
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t5);
+        vm.prank(black);
+        arena.anchor(s, sw, sb, t5, last, prev, false);
+        PitArena.Game memory g = _state(s);
+        require(g.clockBlack == 58000 && g.clockWhite == 57000, "no grace for the anchorer");
+    }
+
+    function testRelayedMoveNeedsTheMoversSignature() public {
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes32 id = arena.gameIdOf(s);
+        uint16[] memory sm = _scholar();
+        bytes memory t4 = _transcript(_prefix(sm, 4), 180, 2); // white to move
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t4);
+        vm.prank(black);
+        arena.anchor(s, sw, sb, t4, last, prev, false);
+        try arena.move(id, sm[4], _moveSig(BS, id, 5, sm[4])) {
+            revert("black moved for white");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSignature.selector);
+        }
+        try arena.move(id, sm[4], _moveSig(WS, id, 6, sm[4])) {
+            revert("signature for another ply");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSignature.selector);
+        }
+        bytes32 h5 = keccak256(abi.encodePacked(arena.headOf(id, t4, 4), sm[4], uint32(184000)));
+        try arena.move(id, sm[4], _sig(WS, arena.headDigest(id, 5, h5))) {
+            revert("off-chain head signature used as a move");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSignature.selector);
+        }
+        bytes memory ok = _moveSig(WS, id, 5, sm[4]);
+        arena.move(id, sm[4], ok);
+        require(_state(s).plies == 5 && _state(s).accepted, "white played on through a relay");
+        try arena.move(id, sm[4], ok) {
+            revert("move replayed");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSignature.selector);
+        }
+    }
+
+    /// White signed a draw at ply 4, then anchored and mated on-chain. Black's late
+    /// countersignature is refused, and a result over the on-chain position still ends the game.
+    function testStaleResultCannotOverturnOnChainPlay() public {
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes32 id = arena.gameIdOf(s);
+        uint16[] memory m = new uint16[](5);
+        m[0] = _mv(12, 28); // e4
+        m[1] = _mv(53, 45); // f6
+        m[2] = _mv(11, 27); // d4
+        m[3] = _mv(54, 38); // g5
+        m[4] = _mv(3, 39); // Qh5#
+        bytes memory t4 = _transcript(_prefix(m, 4), 180, 2);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory drawW,) = _resultSigs(s, t4, 3, 8, true, false);
+        (bytes memory last, bytes memory prev) = _heads(s, t4);
+        vm.prank(white);
+        arena.anchor(s, sw, sb, t4, last, prev, false);
+        vm.prank(white);
+        arena.move(id, m[4], "");
+        PitArena.Game memory g = _state(s);
+        require(g.state == 2 && g.result == 1 && g.reason == 1, "white's checkmate is pending");
+
+        (, bytes memory drawB) = _resultSigs(s, t4, 3, 8, false, true);
+        try arena.settle(s, sw, sb, t4, 3, 8, drawW, drawB) {
+            revert("stale draw accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadTranscript.selector);
+        }
+        bytes memory t5 = abi.encodePacked(t4, m[4], g.clockWhite);
+        require(arena.headOf(id, t5, 5) == g.head, "the on-chain ply continues the transcript");
+        (, bytes memory concede) = _resultSigs(s, t5, 1, 1, false, true);
+        arena.settle(s, sw, sb, t5, 1, 1, "", concede);
+        g = _state(s);
+        require(g.state == 3 && g.result == 1 && g.reason == 1 && g.plies == 5, "conceded over the chain's position");
+    }
+
+    /// Daily game, 7 days per move: black anchors ply 2 after signing ply 4. The contest stays open
+    /// for 2 days plus the move time, then closes.
+    function testDailyContestWindowCoversTheMoveTime() public {
+        uint16[] memory sm = _scholar();
+        for (uint256 late; late < 2; ++late) {
+            PitArena.Setup memory s = _setup(7 days, 0, 1);
+            bytes32 id = arena.gameIdOf(s);
+            bytes memory t4 = _transcript(_prefix(sm, 4), 7 days, 0);
+            bytes memory t2 = _transcript(_prefix(sm, 2), 7 days, 0);
+            (bytes memory sw, bytes memory sb) = _setupSigs(s);
+            (bytes memory last, bytes memory prev) = _heads(s, t2);
+            vm.prank(black);
+            arena.anchor(s, sw, sb, t2, last, prev, false);
+            bytes32 h4 = arena.headOf(id, t4, 4);
+            bytes memory proof = _sig(BS, arena.headDigest(id, 4, h4));
+            uint256 t0 = block.timestamp;
+            if (late == 0) {
+                vm.warp(t0 + 6 days); // the old 2-day window would be long closed
+                arena.contest(id, t2, 4, h4, proof);
+                PitArena.Game memory g = _state(s);
+                require(g.state == 3 && g.result == 1 && g.reason == 12, "black forfeits");
+            } else {
+                vm.warp(t0 + 9 days + 1);
+                try arena.contest(id, t2, 4, h4, proof) {
+                    revert("contest after the window");
+                } catch (bytes memory err) {
+                    _expectError(err, PitArena.ContestClosed.selector);
+                }
+            }
+            vm.warp(t0);
+        }
+    }
+
+    /// Rated games are replayed at settlement: an illegal transcript or a board result the board
+    /// does not show is refused. Unrated games settle but leave no record.
+    function testRatedSettleReplaysTheGame() public {
+        bytes memory junk = new bytes(12); // a1a1 twice
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (, bytes memory rb) = _resultSigs(s, junk, 1, 1, false, true);
+        try arena.settle(s, sw, sb, junk, 1, 1, "", rb) {
+            revert("illegal game rated");
+        } catch (bytes memory err) {
+            _expectError(err, ChessEngine.IllegalMove.selector);
+        }
+        bytes memory t2 = _transcript(_prefix(_scholar(), 2), 60, 0); // e4 e5
+        (, rb) = _resultSigs(s, t2, 1, 1, false, true);
+        try arena.settle(s, sw, sb, t2, 1, 1, "", rb) {
+            revert("checkmate the board does not show");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadResult.selector);
+        }
+        (, rb) = _resultSigs(s, t2, 1, 2, false, true); // a resignation is not for the board to decide
+        arena.settle(s, sw, sb, t2, 1, 2, "", rb);
+        require(_rating(white, 0) == 1520, "rated resignation");
+
+        PitArena.Setup memory u = _setup(60, 0, 0);
+        u.rated = false;
+        (sw, sb) = _setupSigs(u);
+        bytes memory t150 = new bytes(900);
+        (, rb) = _resultSigs(u, t150, 1, 1, false, true);
+        arena.settle(u, sw, sb, t150, 1, 1, "", rb);
+        require(_state(u).state == 3, "unrated game settled");
+        PitLeague.Profile memory p = league.profileOf(league.tokenOf(white));
+        require(p.games == 1 && p.wins == 1 && p.streak == 1, "only the rated game counts");
+        require(p.badges & (league.BADGE_MARATHON() | league.BADGE_CHECKMATE()) == 0, "no badges from unrated games");
+        require(league.standingsOf(league.tokenOf(white))[0].games == 1, "standings count rated games only");
+    }
+
+    /// Ratings move for at most three games per pair per UTC day.
+    function testPairCapLimitsRatingFarming() public {
+        bytes memory t2 = _transcript(_prefix(_scholar(), 2), 60, 0);
+        for (uint256 i; i < 5; ++i) {
+            PitArena.Setup memory s = _setup(60, 0, 0);
+            (bytes memory sw, bytes memory sb) = _setupSigs(s);
+            (, bytes memory rb) = _resultSigs(s, t2, 1, 2, false, true);
+            arena.settle(s, sw, sb, t2, 1, 2, "", rb);
+            PitArena.Game memory g = _state(s);
+            require(i < 3 ? g.whiteDelta > 0 : g.whiteDelta == 0, "deltas");
+        }
+        require(league.profileOf(league.tokenOf(white)).games == 3, "three games count today");
+        uint16 r = _rating(white, 0);
+        require(r > 1500 && r < 1560, "three wins of rating");
+        vm.warp(block.timestamp + 1 days);
+        PitArena.Setup memory s2 = _setup(60, 0, 0);
+        (bytes memory sw2, bytes memory sb2) = _setupSigs(s2);
+        (, bytes memory rb2) = _resultSigs(s2, t2, 1, 2, false, true);
+        arena.settle(s2, sw2, sb2, t2, 1, 2, "", rb2);
+        require(league.profileOf(league.tokenOf(white)).games == 4 && _rating(white, 0) > r, "a new day counts again");
     }
 }

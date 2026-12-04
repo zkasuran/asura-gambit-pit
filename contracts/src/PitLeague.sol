@@ -129,11 +129,15 @@ contract PitLeague {
     mapping(uint64 => uint256[]) internal _arenaPlayers;
     mapping(bytes32 => uint8) internal _pairGames;
     mapping(uint256 => uint64) internal _lastArenaDay;
+    mapping(bytes32 => uint8) internal _pairDay; // rated games counted per pair of Agent IDs per UTC day
 
     uint64 public constant ARENA_MIN = 15 minutes;
     uint64 public constant ARENA_MAX = 7 days;
     uint64 public constant ARENA_GRACE = 2 hours;
     uint8 public constant ARENA_PAIR_CAP = 3;
+    /// @notice Rated games between the same two Agent IDs that count per UTC day. Later games
+    ///         that day leave no record, so a friend who keeps conceding cannot farm a rating.
+    uint8 public constant PAIR_DAILY_CAP = 3;
 
     event Bound(address arena, address gambitBook);
     event PlayerJoined(uint256 indexed tokenId, string handle);
@@ -143,6 +147,7 @@ contract PitLeague {
     event ArenaCreated(uint64 indexed arenaId, uint256 indexed creator, string name, uint64 startsAt, uint64 endsAt);
     event ArenaJoined(uint64 indexed arenaId, uint256 indexed tokenId);
     event ArenaPoints(uint64 indexed arenaId, uint256 indexed tokenId, uint32 points, uint32 total);
+    event PairCapReached(uint256 indexed white, uint256 indexed black, uint64 day);
 
     error NotDeployer();
     error AlreadyBound();
@@ -263,7 +268,9 @@ contract PitLeague {
         return s.rating == 0 ? START_RATING : s.rating;
     }
 
-    /// @notice Record a settled game. Only the game contract can call this.
+    /// @notice Record a settled game. Only the game contract can call this. Only rated games
+    ///         count, at most PAIR_DAILY_CAP per pair of Agent IDs per UTC day: any other game
+    ///         leaves ratings, records, badges, arena points and gambit stats as they were.
     function recordGame(GameResult calldata g)
         external
         returns (int16 whiteDelta, int16 blackDelta, uint16 whiteRating, uint16 blackRating)
@@ -274,20 +281,16 @@ contract PitLeague {
         Standing storage sb = _standings[g.black][cat];
         uint256 rw = _rating(sw);
         uint256 rb = _rating(sb);
-        if (g.rated) {
-            uint256 scoreW = g.result == WHITE_WINS ? 10000 : (g.result == DRAW ? 5000 : 0);
-            int256 dw = eloDelta(rw, rb, scoreW, _k(sw, rw));
-            int256 db = eloDelta(rb, rw, 10000 - scoreW, _k(sb, rb));
-            whiteRating = _apply(sw, rw, dw);
-            blackRating = _apply(sb, rb, db);
-            whiteDelta = int16(int256(uint256(whiteRating)) - int256(rw));
-            blackDelta = int16(int256(uint256(blackRating)) - int256(rb));
-            emit Rated(g.white, cat, whiteRating, whiteDelta);
-            emit Rated(g.black, cat, blackRating, blackDelta);
-        } else {
-            whiteRating = uint16(rw);
-            blackRating = uint16(rb);
-        }
+        if (!g.rated || !_countPair(g.white, g.black)) return (0, 0, uint16(rw), uint16(rb));
+        uint256 scoreW = g.result == WHITE_WINS ? 10000 : (g.result == DRAW ? 5000 : 0);
+        int256 dw = eloDelta(rw, rb, scoreW, _k(sw, rw));
+        int256 db = eloDelta(rb, rw, 10000 - scoreW, _k(sb, rb));
+        whiteRating = _apply(sw, rw, dw);
+        blackRating = _apply(sb, rb, db);
+        whiteDelta = int16(int256(uint256(whiteRating)) - int256(rw));
+        blackDelta = int16(int256(uint256(blackRating)) - int256(rb));
+        emit Rated(g.white, cat, whiteRating, whiteDelta);
+        emit Rated(g.black, cat, blackRating, blackDelta);
         _tally(sw, g.result, WHITE_WINS);
         _tally(sb, g.result, BLACK_WINS);
         _progress(g, g.white, true, rw, rb, cat, whiteRating);
@@ -296,6 +299,19 @@ contract PitLeague {
         if (g.gambitId != 0 && gambitBook != address(0)) {
             IGambitStats(gambitBook).recordPlay(g.gambitId, g.white, g.black, g.result);
         }
+    }
+
+    /// @dev Counts a rated game for the pair today. False once the pair reached the daily cap.
+    function _countPair(uint256 a, uint256 b) internal returns (bool) {
+        (uint256 lo, uint256 hi) = a < b ? (a, b) : (b, a);
+        uint64 day = uint64(block.timestamp / 1 days);
+        bytes32 k = keccak256(abi.encode(lo, hi, day));
+        if (_pairDay[k] >= PAIR_DAILY_CAP) {
+            emit PairCapReached(a, b, day);
+            return false;
+        }
+        _pairDay[k] += 1;
+        return true;
     }
 
     function _apply(Standing storage s, uint256 r, int256 d) internal returns (uint16 nr) {

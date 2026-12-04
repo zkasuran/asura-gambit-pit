@@ -39,41 +39,44 @@ contract PitArena {
     bytes32 public constant HEAD_TYPEHASH = keccak256("MoveHead(bytes32 gameId,uint16 ply,bytes32 head)");
     bytes32 public constant RESULT_TYPEHASH =
         keccak256("GameResult(bytes32 gameId,uint16 plies,bytes32 head,uint8 result,uint8 reason)");
+    bytes32 public constant MOVE_TYPEHASH = keccak256("OnChainMove(bytes32 gameId,uint16 ply,uint16 move)");
 
-    uint8 public constant LIVE = 0;
-    uint8 public constant DAILY = 1;
+    // modes, results, reasons and states (DESIGN.md lists them; clients share them in web/lib/chess.js)
+    uint8 internal constant LIVE = 0;
+    uint8 internal constant DAILY = 1;
 
     // results
-    uint8 public constant WHITE_WINS = 1;
-    uint8 public constant BLACK_WINS = 2;
-    uint8 public constant DRAW = 3;
-    uint8 public constant ABORTED = 4;
+    uint8 internal constant WHITE_WINS = 1;
+    uint8 internal constant BLACK_WINS = 2;
+    uint8 internal constant DRAW = 3;
+    uint8 internal constant ABORTED = 4;
 
     // reasons
-    uint8 public constant CHECKMATE = 1;
-    uint8 public constant RESIGN = 2;
-    uint8 public constant TIMEOUT = 3;
-    uint8 public constant STALEMATE = 4;
-    uint8 public constant INSUFFICIENT = 5;
-    uint8 public constant FIFTY_MOVES = 6;
-    uint8 public constant THREEFOLD = 7;
-    uint8 public constant AGREEMENT = 8;
-    uint8 public constant FIVEFOLD = 9;
-    uint8 public constant SEVENTYFIVE_MOVES = 10;
-    uint8 public constant TIMEOUT_VS_INSUFFICIENT = 11;
-    uint8 public constant FORFEIT = 12;
-    uint8 public constant ABANDONED = 13;
+    uint8 internal constant CHECKMATE = 1;
+    uint8 internal constant RESIGN = 2;
+    uint8 internal constant TIMEOUT = 3;
+    uint8 internal constant STALEMATE = 4;
+    uint8 internal constant INSUFFICIENT = 5;
+    uint8 internal constant FIFTY_MOVES = 6;
+    uint8 internal constant THREEFOLD = 7;
+    uint8 internal constant AGREEMENT = 8;
+    uint8 internal constant FIVEFOLD = 9;
+    uint8 internal constant SEVENTYFIVE_MOVES = 10;
+    uint8 internal constant TIMEOUT_VS_INSUFFICIENT = 11;
+    uint8 internal constant FORFEIT = 12;
+    uint8 internal constant ABANDONED = 13;
 
     // game states
-    uint8 public constant NONE = 0;
-    uint8 public constant ANCHORED = 1;
-    uint8 public constant PENDING = 2;
-    uint8 public constant SETTLED = 3;
+    uint8 internal constant NONE = 0;
+    uint8 internal constant ANCHORED = 1;
+    uint8 internal constant PENDING = 2;
+    uint8 internal constant SETTLED = 3;
 
     uint256 public constant LIVE_WINDOW = 7 days; // a live game must be settled or anchored within
     uint256 public constant DAILY_WINDOW = 120 days;
     uint256 public constant LIVE_CONTEST = 30 minutes;
-    uint256 public constant DAILY_CONTEST = 2 days;
+    uint256 public constant DAILY_CONTEST = 2 days; // plus the time allowed per move
+    uint32 public constant ANCHOR_GRACE_MS = 60_000; // least time the player to move gets after an anchor
     uint256 internal constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     struct Setup {
@@ -329,7 +332,10 @@ contract PitArena {
 
     /// @notice Settle with a signed result. Valid when both sides signed the same GameResult, or
     ///         when only the losing side signed it (resignation, flag fall it admits, checkmate it
-    ///         admits). Works from any state before SETTLED, so an agreement also ends a dispute.
+    ///         admits). Works from any state before SETTLED, so an agreement also ends a dispute,
+    ///         but once a game is on-chain the result must sign the position the chain holds: an
+    ///         older result signature cannot overturn on-chain play. A rated game is replayed, so
+    ///         every move must be legal and a result by a rule of the board must match the board.
     function settle(
         Setup calldata s,
         bytes calldata sigW,
@@ -348,6 +354,7 @@ contract PitArena {
         if (result < WHITE_WINS || result > ABORTED || reason < CHECKMATE || reason > ABANDONED) revert BadResult();
         uint16 plies = uint16(t.length / 6);
         bytes32 head = headOf(gameId, t, plies);
+        if (g.state != NONE && (plies != g.plies || head != g.head)) revert BadTranscript();
         bytes32 rd = resultDigest(gameId, plies, head, result, reason);
         bool w = resultSigW.length != 0 && _sideSigned(s.white, s.whiteSession, rd, resultSigW);
         bool b = resultSigB.length != 0 && _sideSigned(s.black, s.blackSession, rd, resultSigB);
@@ -356,6 +363,7 @@ contract PitArena {
             || (result == WHITE_WINS && b && resultSigW.length == 0);
         if (!agreed && !conceded) revert BadSignature();
         if (conceded && reason == FORFEIT) revert BadResult();
+        if (s.rated && result != ABORTED) reason = _verify(t, result, reason);
         (uint32 gid, uint8 gside) = _gambit(s, t);
         if (g.state == NONE) _copySetup(g, s);
         g.gambitId = gid;
@@ -372,7 +380,8 @@ contract PitArena {
     ///         result (pending until the contest window closes). Otherwise play continues on-chain
     ///         with block time as the clock. `drawClaim` asks for a threefold or fifty-move draw.
     ///         Only a player (wallet or session key) may anchor, because the anchoring player is
-    ///         the one answerable to contest().
+    ///         the one answerable to contest(). In a live game the other player, when it is their
+    ///         turn, starts with at least ANCHOR_GRACE_MS on the clock to notice and answer.
     /// @param sigLast  MoveHead signature by the player who made the last ply, over that ply.
     /// @param sigPrev  MoveHead signature by the other player over the ply before (empty if plies < 2).
     function anchor(
@@ -394,6 +403,14 @@ contract PitArena {
         uint16 n = uint16(t.length / 6);
         _checkHeads(s, gameId, t, n, sigLast, sigPrev);
         (uint32 clockW, uint32 clockB) = _checkClocks(s, t, n);
+        // the player to move did not choose to go on-chain, so their clock starts with time to answer
+        if (s.mode == LIVE) {
+            if (n % 2 == 0) {
+                if (anchorer == 2 && clockW < ANCHOR_GRACE_MS) clockW = ANCHOR_GRACE_MS;
+            } else if (anchorer == 1 && clockB < ANCHOR_GRACE_MS) {
+                clockB = ANCHOR_GRACE_MS;
+            }
+        }
 
         (uint256 sb, uint256 sm) = engine.startPosition();
         ChessEngine.Outcome memory o = engine.replay(sb, sm, t, 6);
@@ -414,7 +431,7 @@ contract PitArena {
         g.board = o.board;
         g.meta = o.meta;
         g.state = ANCHORED;
-        uint64 until = uint64(block.timestamp + (s.mode == LIVE ? LIVE_CONTEST : DAILY_CONTEST));
+        uint64 until = uint64(block.timestamp + _window(g));
         emit GameTranscript(gameId, t);
         emit GameAnchored(gameId, anchorer, n, g.head, until);
 
@@ -493,14 +510,42 @@ contract PitArena {
         return (0, 0);
     }
 
+    /// @dev A rated result must come from a legal game. Replays the transcript (reverting on an
+    ///      illegal move) and, when the reason is a rule of the board, requires the board's verdict
+    ///      and returns the board's own reason.
+    function _verify(bytes calldata t, uint8 result, uint8 reason) internal view returns (uint8) {
+        (uint256 sb, uint256 sm) = engine.startPosition();
+        ChessEngine.Outcome memory o = engine.replay(sb, sm, t, 6);
+        if (
+            reason == RESIGN || reason == TIMEOUT || reason == AGREEMENT || reason == TIMEOUT_VS_INSUFFICIENT
+                || reason >= FORFEIT
+        ) return reason;
+        (uint8 r, uint8 why) = _judge(o, true);
+        if (r != result) revert BadResult();
+        return why;
+    }
+
     // ------------------------------------------------------------------ on-chain play
 
-    /// @notice Play a move in an anchored game, from the wallet or the session key of the side to move.
-    function move(bytes32 gameId, uint16 mv) external {
+    /// @notice Play a move in an anchored game. With an empty `sig` the sender must be the side to
+    ///         move (wallet or session key). Otherwise `sig` is that side's OnChainMove signature
+    ///         (session key or wallet) over the next ply, and anyone may send it: a relay or the
+    ///         opponent can carry the move, so the player needs no gas and no wallet prompt.
+    function move(bytes32 gameId, uint16 mv, bytes calldata sig) external {
         Game storage g = _games[gameId];
         if (g.state != ANCHORED) revert WrongState(g.state);
         uint256 side = g.meta & 1;
-        uint8 who = _gamePlayerOf(g, msg.sender);
+        uint8 who;
+        if (sig.length == 0) {
+            who = _gamePlayerOf(g, msg.sender);
+        } else {
+            bytes32 d = _digest(keccak256(abi.encode(MOVE_TYPEHASH, gameId, g.plies + 1, mv)));
+            bool ok = side == 0
+                ? _sideSigned(g.white, g.whiteSession, d, sig)
+                : _sideSigned(g.black, g.blackSession, d, sig);
+            if (!ok) revert BadSignature();
+            who = uint8(side + 1);
+        }
         if (who != side + 1) revert NotYourTurn();
         uint256 elapsed = block.timestamp - g.turnStart;
         uint32 clock;
@@ -594,9 +639,7 @@ contract PitArena {
     function contest(bytes32 gameId, bytes calldata t, uint16 ply, bytes32 head, bytes calldata sig) external {
         Game storage g = _games[gameId];
         if (g.state != ANCHORED && g.state != PENDING) revert WrongState(g.state);
-        if (g.accepted) revert ContestClosed();
-        uint256 window = g.mode == LIVE ? LIVE_CONTEST : DAILY_CONTEST;
-        if (block.timestamp > uint256(g.anchoredAt) + window) revert ContestClosed();
+        if (g.accepted || block.timestamp > uint256(g.anchoredAt) + _window(g)) revert ContestClosed();
         if (t.length / 6 != g.anchoredPlies || headOf(gameId, t, g.anchoredPlies) != g.anchoredHead) {
             revert BadTranscript();
         }
@@ -617,8 +660,7 @@ contract PitArena {
     function finalize(bytes32 gameId) external {
         Game storage g = _games[gameId];
         if (g.state != PENDING) revert WrongState(g.state);
-        uint256 window = g.mode == LIVE ? LIVE_CONTEST : DAILY_CONTEST;
-        if (!g.accepted && block.timestamp <= uint256(g.anchoredAt) + window) revert TooEarly();
+        if (!g.accepted && block.timestamp <= uint256(g.anchoredAt) + _window(g)) revert TooEarly();
         _finish(gameId, g, g.result, g.reason);
     }
 
@@ -631,14 +673,19 @@ contract PitArena {
     function _pend(bytes32 gameId, Game storage g, uint8 result, uint8 reason) internal {
         g.result = result;
         g.reason = reason;
-        uint256 window = g.mode == LIVE ? LIVE_CONTEST : DAILY_CONTEST;
-        uint256 after_ = uint256(g.anchoredAt) + window;
         if (g.accepted) {
             _finish(gameId, g, result, reason);
             return;
         }
         g.state = PENDING;
-        emit GamePending(gameId, result, reason, uint64(after_));
+        emit GamePending(gameId, result, reason, uint64(uint256(g.anchoredAt) + _window(g)));
+    }
+
+    /// @dev How long the other player may contest an anchor: 30 minutes in a live game. In a daily
+    ///      game two days plus the time allowed per move, so the window never closes while the
+    ///      other player still has time to answer.
+    function _window(Game storage g) internal view returns (uint256) {
+        return g.mode == LIVE ? LIVE_CONTEST : DAILY_CONTEST + g.baseSeconds;
     }
 
     // ------------------------------------------------------------------ recording
