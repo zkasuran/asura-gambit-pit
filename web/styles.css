@@ -103,6 +103,10 @@ header {
 .chip { font-size: 13px; color: var(--ink); background: var(--panel2); border: 1px solid var(--edge);
   border-radius: 999px; padding: 5px 11px; cursor: pointer; }
 .chip[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
+.tag { font-size: 12px; font-weight: 700; border-radius: 999px; padding: 3px 9px; border: 1px solid var(--edge); color: var(--muted); }
+.tag.live { color: var(--acc-ink); background: var(--acc); border-color: var(--acc); }
+.tag.prog { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 45%, transparent); background: color-mix(in srgb, var(--acc) 12%, transparent); }
+.card .fmt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 
 /* sections */
 section { padding: 48px 0; border-top: 1px solid var(--edge); scroll-margin-top: calc(var(--h) + 12px); }
