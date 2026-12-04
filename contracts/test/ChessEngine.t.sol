@@ -199,6 +199,43 @@ contract ChessEngineTest {
     function _eq(uint256 i, string memory field, uint256 got, uint256 want) internal pure {
         if (got != want) revert GameMismatch(i, field, got, want);
     }
+
+    function _m(uint256 from, uint256 to, uint256 promo) internal pure returns (bytes2) {
+        return bytes2(uint16(from | (to << 6) | (promo << 12)));
+    }
+
+    /// White king e1, white pawn a7, black king h8, white to move.
+    function _kpk() internal view returns (uint256 b, uint256 m) {
+        bytes32 b0 = bytes32(uint256(6) << (8 * (31 - 4))); // K on e1
+        bytes32 b1 = bytes32((uint256(1) << (8 * (31 - 16))) | (uint256(14) << (8 * (31 - 31)))); // P a7, k h8
+        return e.fromPacked(b0, b1, true);
+    }
+
+    /// A promotion that leaves both sides unable to mate ends the game, like a capture does.
+    function testDeadPositionAfterAPromotionEndsTheReplay() public view {
+        (uint256 b, uint256 m) = _kpk();
+        bytes memory underpromote = abi.encodePacked(_m(48, 56, 2), _m(63, 54, 0)); // a8=N, Kg7
+        try e.replay(b, m, underpromote, 2) {
+            revert("move after a dead position accepted");
+        } catch (bytes memory err) {
+            require(bytes4(err) == ChessEngine.GameAlreadyOver.selector, "GameAlreadyOver");
+        }
+        ChessEngine.Outcome memory o = e.replay(b, m, abi.encodePacked(_m(48, 56, 2)), 2);
+        require(o.insufficientWhite && o.insufficientBlack, "a8=N is a dead position");
+        o = e.replay(b, m, abi.encodePacked(_m(48, 56, 5), _m(63, 54, 0)), 2); // a8=Q goes on
+        require(o.plies == 2 && !o.insufficientWhite, "a8=Q keeps the game going");
+    }
+
+    /// The best material balance the side to move can reach with one reply.
+    function testBestReplyBalance() public view {
+        (uint256 sb, uint256 sm) = e.startPosition();
+        bytes memory kga = abi.encodePacked(_m(12, 28, 0), _m(52, 36, 0), _m(13, 29, 0), _m(36, 29, 0));
+        ChessEngine.Outcome memory o = e.replay(sb, sm, kga, 2);
+        require(e.bestReplyBalance(o.board, o.meta) == -1, "after 2...exf4 white stays a pawn down");
+        bytes memory scandi = abi.encodePacked(_m(12, 28, 0), _m(51, 35, 0), _m(28, 35, 0));
+        o = e.replay(sb, sm, scandi, 2);
+        require(e.bestReplyBalance(o.board, o.meta) == 0, "after 2.exd5 Qxd5 wins the pawn back");
+    }
 }
 
 /// @notice Gas profile of a replay, for the README. Not a correctness test.

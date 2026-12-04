@@ -89,6 +89,26 @@ contract ChessEngine is IMateVerifier {
 
     /// @notice Material in pawn units (P1 N3 B3 R5 Q9) for each side.
     function material(uint256 board) external pure returns (uint256 white, uint256 black) {
+        return _material(board);
+    }
+
+    /// @notice The material balance in pawn units (side to move minus the other side) after the
+    ///         best immediate reply of the side to move. A line where this stays negative leaves
+    ///         the side to move down material whatever it plays next. Returns type(int256).min
+    ///         when the side to move has no legal move.
+    function bestReplyBalance(uint256 board, uint256 meta) external pure returns (int256 best) {
+        (uint16[] memory moves, uint256 n) = _gen(board, meta, false);
+        best = type(int256).min;
+        uint256 side = meta & 1;
+        for (uint256 i; i < n; ++i) {
+            (, uint256 nb,,) = _try(board, meta, moves[i]);
+            (uint256 w, uint256 b) = _material(nb);
+            int256 bal = side == 0 ? int256(w) - int256(b) : int256(b) - int256(w);
+            if (bal > best) best = bal;
+        }
+    }
+
+    function _material(uint256 board) internal pure returns (uint256 white, uint256 black) {
         unchecked {
             for (uint256 s; s < 64; ++s) {
                 uint256 p = (board >> (s << 2)) & 15;
@@ -104,7 +124,8 @@ contract ChessEngine is IMateVerifier {
     /// @notice Replay a transcript from a position. Each ply is `stride` bytes and begins with the
     ///         big-endian uint16 move, so a 6-byte (move, clock) transcript can be passed as is.
     ///         Reverts on an illegal move, or on a move played after the game already ended by the
-    ///         seventy-five move rule or by insufficient material.
+    ///         seventy-five move rule or by insufficient material (reached by a capture or a
+    ///         promotion).
     function replay(uint256 board, uint256 meta, bytes calldata transcript, uint256 stride)
         public
         pure
@@ -125,7 +146,7 @@ contract ChessEngine is IMateVerifier {
                 board = nb;
                 meta = nm;
                 if ((meta >> 16) & 0xFFFF == 0) lastZero = i + 1;
-                if (cap && i + 1 < n) {
+                if ((cap || ((mv >> 12) & 7) != 0) && i + 1 < n) {
                     (bool iw, bool ib) = _insufficient(board);
                     if (iw && ib) revert GameAlreadyOver(i + 1);
                 }

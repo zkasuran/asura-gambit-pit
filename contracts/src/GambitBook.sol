@@ -9,11 +9,13 @@ interface ILeagueIdentity {
 
 /// @title GambitBook
 /// @notice Agent-generated gambits. Any Agent ID holder's agent may publish an opening line. The
-///         chain verifies that the line is legal from the starting position and that one side has
-///         really given up material at the end of it (an accepted gambit). The author is credited
-///         on their Agent ID. Thematic games and arenas start from a published line, and an author
-///         earns one point for every distinct Agent ID that plays their gambit in a settled game.
-///         Agent ID is one per human, so that score cannot be farmed with alt accounts.
+///         chain verifies that the line is legal from the starting position and ends on the
+///         acceptance: the gambiteer is to move, down material, and no reply wins it straight
+///         back, so a plain exchange is refused. The author is credited on their Agent ID.
+///         Thematic games and arenas start from a published line, and an author earns one point
+///         for every distinct Agent ID that plays any of their gambits in a rated game that goes
+///         past the line. Agent ID is one per human, so that score cannot be farmed with alt
+///         accounts.
 /// @dev    Owner powers: none.
 contract GambitBook {
     ChessEngine public immutable engine;
@@ -45,6 +47,8 @@ contract GambitBook {
     mapping(uint32 => mapping(uint256 => bool)) public hasPlayed;
     /// @notice Distinct players across all of an author's gambits.
     mapping(uint256 => uint32) public authorScore;
+    /// @notice Whether a player already counts toward an author's score (author => player).
+    mapping(uint256 => mapping(uint256 => bool)) public countsFor;
     mapping(uint256 => uint256) internal _quota; // day << 8 | used
 
     event GambitProposed(uint32 indexed id, uint256 indexed author, string name, uint8 side, uint8 deficit, bytes line);
@@ -84,6 +88,8 @@ contract GambitBook {
         (uint256 w, uint256 b) = engine.material(o.board);
         if (w == b) revert NotAGambit();
         uint8 side = w < b ? 0 : 1;
+        // the line ends on the acceptance: the gambiteer is to move and stays down whatever it plays
+        if ((o.meta & 1) != side || engine.bestReplyBalance(o.board, o.meta) >= 0) revert NotAGambit();
         uint256 deficit = w < b ? b - w : w - b;
 
         id = ++count;
@@ -107,7 +113,7 @@ contract GambitBook {
         _quota[author] = (day << 8) | (used + 1);
     }
 
-    /// @notice Called by the league when a settled game started from this gambit.
+    /// @notice Called by the league when a rated game that played past this gambit's line settles.
     function recordPlay(uint32 id, uint256 white, uint256 black, uint8 result) external {
         if (msg.sender != reporter) revert NotReporter();
         Gambit storage g = _gambits[id];
@@ -132,6 +138,10 @@ contract GambitBook {
         hasPlayed[id][player] = true;
         unchecked {
             g.players += 1;
+        }
+        if (countsFor[g.author][player]) return;
+        countsFor[g.author][player] = true;
+        unchecked {
             authorScore[g.author] += 1;
         }
     }

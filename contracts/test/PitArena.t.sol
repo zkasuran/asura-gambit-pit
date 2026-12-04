@@ -9,6 +9,20 @@ import {IAgentId} from "../src/IAgentId.sol";
 import {MockAgentId} from "./MockAgentId.sol";
 import {Vm} from "./Vm.sol";
 
+/// A contract wallet that accepts ERC-1271 signatures from a signer it can change.
+contract RotatingWallet {
+    address public signer;
+
+    constructor(address s) {
+        signer = s;
+    }
+
+    function isValidSignature(bytes32 h, bytes calldata sig) external view returns (bytes4) {
+        if (sig.length != 65) return 0xffffffff;
+        return ecrecover(h, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])) == signer ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
+    }
+}
+
 contract PitArenaTest {
     Vm internal constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
 
@@ -572,19 +586,19 @@ contract PitArenaTest {
         require(badges & league.BADGE_GAMBITEER() != 0, "gambiteer badge");
     }
 
-    function testThematicGameMustFollowTheLine() public {
+    /// A thematic game that leaves the line still settles, without gambit credit.
+    function testOffBookThematicGameSettlesWithoutCredit() public {
         vm.prank(carol);
         uint32 gid = book.propose("King's Gambit Accepted", _kingsGambit());
         PitArena.Setup memory s = _setup(300, 3, 0);
         s.gambitId = gid;
-        bytes memory t = _transcript(_prefix(_scholar(), 4), 300, 3); // Bc4 instead of f4
+        bytes memory t = _transcript(_prefix(_scholar(), 6), 300, 3); // Bc4 instead of f4
         (bytes memory sw, bytes memory sb) = _setupSigs(s);
         (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
-        try arena.settle(s, sw, sb, t, 3, 8, rw, rb) {
-            revert("off-book game accepted");
-        } catch (bytes memory err) {
-            _expectError(err, PitArena.GambitMismatch.selector);
-        }
+        arena.settle(s, sw, sb, t, 3, 8, rw, rb);
+        PitArena.Game memory g = _state(s);
+        require(g.state == 3 && g.gambitId == 0, "settled without gambit credit");
+        require(book.gambitOf(gid).games == 0, "the gambit records no game");
     }
 
     function testGambitBookRefusals() public {
@@ -805,7 +819,7 @@ contract PitArenaTest {
             arena.anchor(s, sw, sb, t2, last, prev, false);
             bytes32 h4 = arena.headOf(id, t4, 4);
             bytes memory proof = _sig(BS, arena.headDigest(id, 4, h4));
-            uint256 t0 = block.timestamp;
+            uint256 t0 = s.createdAt;
             if (late == 0) {
                 vm.warp(t0 + 6 days); // the old 2-day window would be long closed
                 arena.contest(id, t2, 4, h4, proof);
@@ -879,5 +893,360 @@ contract PitArenaTest {
         (, bytes memory rb2) = _resultSigs(s2, t2, 1, 2, false, true);
         arena.settle(s2, sw2, sb2, t2, 1, 2, "", rb2);
         require(league.profileOf(league.tokenOf(white)).games == 4 && _rating(white, 0) > r, "a new day counts again");
+    }
+
+    // ------------------------------------------------------------------ signatures, setups and windows
+
+    /// Signatures are ECDSA only: a contract wallet's ERC-1271 approval is not a signature here,
+    /// so nobody can withdraw a setup signature after the game.
+    function testContractWalletSignaturesAreRefused() public {
+        RotatingWallet w = new RotatingWallet(vm.addr(0xE1));
+        aid.register(address(w), "erin");
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        s.black = address(w);
+        bytes32 id = arena.gameIdOf(s);
+        bytes memory sw = _sig(WK, id);
+        bytes memory sb = _sig(0xE1, id); // valid for the wallet through ERC-1271
+        bytes memory t = _transcript(_prefix(_scholar(), 2), 180, 2);
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
+        try arena.settle(s, sw, sb, t, 3, 8, rw, rb) {
+            revert("ERC-1271 setup signature accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSignature.selector);
+        }
+    }
+
+    function testSetupsThatShareAnAddressAcrossSidesAreRefused() public {
+        bytes memory t = _transcript(_prefix(_scholar(), 2), 60, 0);
+        for (uint256 k; k < 3; ++k) {
+            PitArena.Setup memory s = _setup(60, 0, 0);
+            if (k == 0) s.whiteSession = s.black;
+            if (k == 1) s.blackSession = s.white;
+            if (k == 2) s.blackSession = s.whiteSession;
+            (bytes memory sw, bytes memory sb) = _setupSigs(s);
+            (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
+            try arena.settle(s, sw, sb, t, 3, 8, rw, rb) {
+                revert("shared address accepted");
+            } catch (bytes memory err) {
+                _expectError(err, PitArena.BadSetup.selector);
+            }
+        }
+    }
+
+    function testSetupTimesAreBounded() public {
+        bytes memory t = _transcript(_prefix(_scholar(), 2), 60, 0);
+        // createdAt more than 5 minutes ahead
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        s.createdAt = uint64(block.timestamp + 6 minutes);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
+        try arena.settle(s, sw, sb, t, 3, 8, rw, rb) {
+            revert("future setup accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadSetup.selector);
+        }
+        // a daily setup stays usable for a year, not longer
+        PitArena.Setup memory d = _setup(1 days, 0, 1);
+        (sw, sb) = _setupSigs(d);
+        bytes memory td = _transcript(_prefix(_scholar(), 2), 1 days, 0);
+        (rw, rb) = _resultSigs(d, td, 3, 8, true, true);
+        uint256 t0 = d.createdAt; // a memory value: via_ir may re-read block.timestamp after a warp
+        vm.warp(t0 + 366 days);
+        try arena.settle(d, sw, sb, td, 3, 8, rw, rb) {
+            revert("expired daily setup accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.Expired.selector);
+        }
+        vm.warp(t0 + 200 days);
+        arena.settle(d, sw, sb, td, 3, 8, rw, rb);
+        require(_state(d).state == 3, "a 200-day-old daily setup settles");
+    }
+
+    // ------------------------------------------------------------------ on-chain endings
+
+    /// claimDraw proves a repetition across the off-chain and the on-chain parts, live and daily.
+    function testClaimDrawAcrossTheAnchor() public {
+        for (uint8 mode; mode < 2; ++mode) {
+            uint32 base = mode == 0 ? 300 : 1 days;
+            PitArena.Setup memory s = _setup(base, 0, mode);
+            bytes32 id = arena.gameIdOf(s);
+            uint16[] memory m = new uint16[](4);
+            m[0] = _mv(6, 21); // Nf3
+            m[1] = _mv(62, 45); // Nf6
+            m[2] = _mv(21, 6); // Ng1
+            m[3] = _mv(45, 62); // Ng8
+            bytes memory t = _transcript(m, base, 0);
+            (bytes memory sw, bytes memory sb) = _setupSigs(s);
+            (bytes memory last, bytes memory prev) = _heads(s, t);
+            vm.prank(white);
+            arena.anchor(s, sw, sb, t, last, prev, false);
+            for (uint256 i; i < 4; ++i) {
+                vm.warp(block.timestamp + 1);
+                vm.prank(i % 2 == 0 ? white : black);
+                arena.move(id, m[i], "");
+                PitArena.Game memory g = _state(s);
+                uint32 c = mode == 0 ? (i % 2 == 0 ? g.clockWhite : g.clockBlack) : 0;
+                t = abi.encodePacked(t, m[i], c);
+            }
+            vm.prank(black);
+            arena.claimDraw(id, t);
+            PitArena.Game memory f = _state(s);
+            require(f.state == 3 && f.result == 3 && f.reason == 7, "threefold across the anchor");
+        }
+    }
+
+    /// White rewrites its last move into a mate and anchors. The result is pending, and black's
+    /// copy of white's real signed move makes white forfeit.
+    function testRewrittenMateIsContestedWhilePending() public {
+        PitArena.Setup memory s = _setup(180, 2, 0);
+        bytes32 id = arena.gameIdOf(s);
+        uint16[] memory real = _scholar();
+        real[6] = _mv(11, 19); // the real seventh ply: d3
+        bytes memory tReal = _transcript(real, 180, 2);
+        bytes memory tFake = _transcript(_scholar(), 180, 2); // claims Qxf7# instead
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, tFake);
+        vm.prank(white);
+        arena.anchor(s, sw, sb, tFake, last, prev, false);
+        require(_state(s).state == 2 && _state(s).result == 1, "the fake mate is pending");
+        bytes32 h7 = arena.headOf(id, tReal, 7);
+        vm.prank(black);
+        arena.contest(id, tFake, 7, h7, _sig(WS, arena.headDigest(id, 7, h7)));
+        PitArena.Game memory g = _state(s);
+        require(g.state == 3 && g.result == 2 && g.reason == 12, "white forfeits");
+    }
+
+    /// A real 52-ply game (python-chess 1.11.2, seed 7) where black has only its king and white
+    /// is to move. White's flag on-chain is a draw: black cannot mate.
+    function testTimeoutAgainstALoneKingIsADraw() public {
+        bytes memory raw = hex"04490bf7048a0b7e028309b6070a072d074d049c0481076608520ab9078e059d0c210c38058f0230020008710bc70bff05c505ef05c6093404cb082a08080b7508600a3a0921092d035704e802c203130304067d064b07fb07d608b208990af30ae20724070d0d7c";
+        uint16[] memory m = new uint16[](raw.length / 2);
+        for (uint256 i; i < m.length; ++i) m[i] = uint16(uint8(raw[2 * i])) << 8 | uint16(uint8(raw[2 * i + 1]));
+        PitArena.Setup memory s = _setup(180, 0, 0);
+        bytes memory t = _transcript(m, 180, 0);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t);
+        vm.prank(black);
+        arena.anchor(s, sw, sb, t, last, prev, false);
+        PitArena.Game memory g = _state(s);
+        require(g.state == 1 && (g.meta & 1) == 0, "anchored, white to move");
+        vm.warp(block.timestamp + g.clockWhite / 1000 + 1);
+        bytes32 id = arena.gameIdOf(s);
+        arena.claimTimeout(id);
+        vm.warp(block.timestamp + 31 minutes);
+        arena.finalize(id);
+        g = _state(s);
+        require(g.state == 3 && g.result == 3 && g.reason == 11, "draw: time against insufficient material");
+    }
+
+    // ------------------------------------------------------------------ the ply cap
+
+    uint256 internal constant TX_GAS_CAP = 16_777_216;
+
+    function _calldataGas(bytes memory data) internal pure returns (uint256 gas) {
+        for (uint256 i; i < data.length; ++i) gas += data[i] == 0 ? 4 : 16;
+    }
+
+    /// A legal game of knight shuffles with a pawn push every 149 plies, so neither the
+    /// seventy-five move rule nor fivefold repetition ends it.
+    function _longGame(uint256 total) internal pure returns (bytes memory t) {
+        uint16[14] memory wp = [
+            _mv(8, 16), _mv(16, 24), _mv(9, 17), _mv(17, 25), _mv(11, 19), _mv(19, 27), _mv(12, 20),
+            _mv(20, 28), _mv(13, 21), _mv(21, 29), _mv(14, 22), _mv(22, 30), _mv(15, 23), _mv(23, 31)
+        ];
+        uint16[14] memory bp = [
+            _mv(48, 40), _mv(40, 32), _mv(49, 41), _mv(41, 33), _mv(51, 43), _mv(43, 35), _mv(52, 44),
+            _mv(44, 36), _mv(53, 45), _mv(45, 37), _mv(54, 46), _mv(46, 38), _mv(55, 47), _mv(47, 39)
+        ];
+        t = new bytes(total * 6);
+        bool wOut;
+        bool bOut;
+        uint256 wi;
+        uint256 bi;
+        for (uint256 ply; ply < total; ++ply) {
+            bool whiteToMove = ply % 2 == 0;
+            uint16 mv;
+            if (ply % 149 == 148) {
+                mv = whiteToMove ? wp[wi++] : bp[bi++];
+            } else if (whiteToMove) {
+                mv = wOut ? _mv(18, 1) : _mv(1, 18);
+                wOut = !wOut;
+            } else {
+                mv = bOut ? _mv(42, 57) : _mv(57, 42);
+                bOut = !bOut;
+            }
+            uint256 o = ply * 6;
+            t[o] = bytes1(uint8(mv >> 8));
+            t[o + 1] = bytes1(uint8(mv));
+            t[o + 4] = 0xEA; // clock 60000 ms
+            t[o + 5] = 0x60;
+        }
+    }
+
+    function _slice(bytes memory t, uint256 plies) internal pure returns (bytes memory out) {
+        out = new bytes(plies * 6);
+        for (uint256 i; i < out.length; ++i) out[i] = t[i];
+    }
+
+    /// At MAX_PLIES the game is a draw, anchor and a rated settle both fit in one transaction, and
+    /// a longer transcript is refused.
+    function testPlyCapDrawsAndFitsInOneTransaction() public {
+        uint256 cap = arena.MAX_PLIES();
+        bytes memory t = _longGame(cap + 1);
+        bytes memory tc = _slice(t, cap);
+
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, tc);
+        bytes memory data = abi.encodeCall(PitArena.anchor, (s, sw, sb, tc, last, prev, false));
+        vm.prank(black);
+        uint256 g0 = gasleft();
+        (bool ok,) = address(arena).call(data);
+        uint256 anchorGas = g0 - gasleft() + 21000 + _calldataGas(data);
+        require(ok, "anchor at the cap");
+        PitArena.Game memory g = _state(s);
+        require(g.state == 2 && g.result == 3 && g.reason == 14, "move limit draw, pending");
+        require(anchorGas < TX_GAS_CAP, "anchor fits in one transaction");
+        emit log_named_uint("anchor gas at MAX_PLIES incl. intrinsic and calldata", anchorGas);
+
+        PitArena.Setup memory r = _setup(60, 0, 0);
+        (sw, sb) = _setupSigs(r);
+        (bytes memory rw, bytes memory rb) = _resultSigs(r, tc, 3, 14, true, true);
+        data = abi.encodeCall(PitArena.settle, (r, sw, sb, tc, 3, 14, rw, rb));
+        g0 = gasleft();
+        (ok,) = address(arena).call(data);
+        uint256 settleGas = g0 - gasleft() + 21000 + _calldataGas(data);
+        require(ok, "rated settle at the cap");
+        require(_state(r).state == 3 && _state(r).reason == 14, "settled as a move limit draw");
+        require(settleGas < TX_GAS_CAP, "rated settle fits in one transaction");
+        emit log_named_uint("rated settle gas at MAX_PLIES incl. intrinsic and calldata", settleGas);
+
+        PitArena.Setup memory x = _setup(60, 0, 0);
+        (sw, sb) = _setupSigs(x);
+        (last, prev) = _heads(x, t);
+        vm.prank(black);
+        try arena.anchor(x, sw, sb, t, last, prev, false) {
+            revert("transcript past the cap accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitArena.BadTranscript.selector);
+        }
+    }
+
+    /// The move that reaches MAX_PLIES on-chain ends the game as a draw.
+    function testOnChainMoveAtThePlyCapDraws() public {
+        uint256 cap = arena.MAX_PLIES();
+        bytes memory t = _longGame(cap);
+        bytes memory t1 = _slice(t, cap - 1); // black to move at the last ply
+        PitArena.Setup memory s = _setup(60, 0, 0);
+        bytes32 id = arena.gameIdOf(s);
+        (bytes memory sw, bytes memory sb) = _setupSigs(s);
+        (bytes memory last, bytes memory prev) = _heads(s, t1);
+        vm.prank(white);
+        arena.anchor(s, sw, sb, t1, last, prev, false);
+        uint16 mv = uint16(uint8(t[(cap - 1) * 6])) << 8 | uint16(uint8(t[(cap - 1) * 6 + 1]));
+        vm.prank(black);
+        arena.move(id, mv, "");
+        PitArena.Game memory g = _state(s);
+        require(g.state == 3 && g.result == 3 && g.reason == 14 && g.plies == cap, "drawn at the cap, final");
+    }
+
+    event log_named_uint(string key, uint256 val);
+
+    // ------------------------------------------------------------------ gambit book and league
+
+    function _qga() internal pure returns (bytes memory) {
+        return abi.encodePacked(_mv(11, 27), _mv(51, 35), _mv(10, 26), _mv(35, 26)); // d4 d5 c4 dxc4
+    }
+
+    /// A gambit ends on the acceptance with the gambiteer to move and unable to win the material
+    /// straight back. Exchanges and lines that end on another move are refused.
+    function testGambitBookRefusesExchanges() public {
+        vm.startPrank(carol);
+        bytes[3] memory bad = [
+            abi.encodePacked(_mv(12, 28), _mv(51, 35), _mv(28, 35)), // Scandinavian: Qxd5 regains
+            abi.encodePacked(_mv(12, 28), _mv(52, 36), _mv(6, 21), _mv(57, 42), _mv(5, 33), _mv(48, 40), _mv(33, 42)), // exchange Ruy Lopez
+            abi.encodePacked(_kingsGambit(), _mv(6, 21)) // gambit accepted, then Nf3: black to move
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            try book.propose("Not a gambit", bad[i]) {
+                revert("exchange accepted as a gambit");
+            } catch (bytes memory err) {
+                _expectError(err, GambitBook.NotAGambit.selector);
+            }
+        }
+        uint32 q = book.propose("Queen's Gambit Accepted", _qga());
+        vm.stopPrank();
+        GambitBook.Gambit memory gb = book.gambitOf(q);
+        require(gb.side == 0 && gb.deficit == 1, "white gambits a pawn");
+    }
+
+    /// The author scores once per distinct player across all their gambits, and only for rated
+    /// games that went past the line.
+    function testAuthorScoreCountsDistinctPlayersPastTheLine() public {
+        vm.startPrank(carol);
+        uint32 k = book.propose("King's Gambit Accepted", _kingsGambit());
+        uint32 q = book.propose("Queen's Gambit Accepted", _qga());
+        vm.stopPrank();
+        uint256 carolId = uint256(keccak256("carol"));
+        bytes[3] memory lines = [
+            _kingsGambit(), // the line alone: no credit
+            abi.encodePacked(_kingsGambit(), _mv(6, 21)), // KGA, then Nf3
+            abi.encodePacked(_qga(), _mv(12, 20)) // QGA, then e3
+        ];
+        uint32[3] memory ids = [k, k, q];
+        for (uint256 i; i < 3; ++i) {
+            PitArena.Setup memory s = _setup(300, 3, 0);
+            s.gambitId = ids[i];
+            uint16[] memory m = new uint16[](lines[i].length / 2);
+            for (uint256 j; j < m.length; ++j) m[j] = uint16(uint8(lines[i][2 * j])) << 8 | uint16(uint8(lines[i][2 * j + 1]));
+            bytes memory t = _transcript(m, 300, 3);
+            (bytes memory sw, bytes memory sb) = _setupSigs(s);
+            (bytes memory rw, bytes memory rb) = _resultSigs(s, t, 3, 8, true, true);
+            arena.settle(s, sw, sb, t, 3, 8, rw, rb);
+            require(_state(s).gambitId == (i == 0 ? 0 : ids[i]), "credit only past the line");
+        }
+        require(book.gambitOf(k).games == 1 && book.gambitOf(q).games == 1, "one credited game each");
+        require(book.gambitOf(k).players == 2 && book.gambitOf(q).players == 2, "two players each");
+        require(book.authorScore(carolId) == 2, "two distinct humans across both gambits");
+    }
+
+    function testBindIsOneTimeAndRefusesZeroAddresses() public {
+        PitLeague l = new PitLeague(IAgentId(address(aid)));
+        try l.bind(address(0), address(book)) {
+            revert("zero arena accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitLeague.ZeroAddress.selector);
+        }
+        vm.prank(carol);
+        try l.bind(address(arena), address(book)) {
+            revert("bound by a stranger");
+        } catch (bytes memory err) {
+            _expectError(err, PitLeague.NotDeployer.selector);
+        }
+        l.bind(address(arena), address(book));
+        try l.bind(address(arena), address(book)) {
+            revert("bound twice");
+        } catch (bytes memory err) {
+            _expectError(err, PitLeague.AlreadyBound.selector);
+        }
+    }
+
+    function testCreateArenaRefusesTermsNoGameCanUse() public {
+        uint64 now_ = uint64(block.timestamp);
+        vm.startPrank(carol);
+        try league.createArena("Too fast", now_, now_ + 1 hours, 14, 0, 0) {
+            revert("14 s arena accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitLeague.BadArena.selector);
+        }
+        try league.createArena("No such gambit", now_, now_ + 1 hours, 180, 2, 99) {
+            revert("unknown gambit accepted");
+        } catch (bytes memory err) {
+            _expectError(err, PitLeague.BadArena.selector);
+        }
+        uint32 k = book.propose("King's Gambit Accepted", _kingsGambit());
+        uint64 a = league.createArena("King's Gambit Friday", now_, now_ + 1 hours, 180, 2, k);
+        vm.stopPrank();
+        require(league.arenaOf(a).gambitId == k, "arena with a published gambit");
     }
 }

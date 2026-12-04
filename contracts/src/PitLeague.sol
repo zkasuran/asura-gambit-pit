@@ -5,6 +5,7 @@ import {IAgentId} from "./IAgentId.sol";
 
 interface IGambitStats {
     function recordPlay(uint32 gambitId, uint256 white, uint256 black, uint8 result) external;
+    function count() external view returns (uint32);
 }
 
 /// @title PitLeague
@@ -151,6 +152,7 @@ contract PitLeague {
 
     error NotDeployer();
     error AlreadyBound();
+    error ZeroAddress();
     error NotBound();
     error NoAgentId();
     error AgentIdMismatch();
@@ -175,6 +177,7 @@ contract PitLeague {
     function bind(address _arena, address _gambitBook) external {
         if (msg.sender != deployer) revert NotDeployer();
         if (arena != address(0)) revert AlreadyBound();
+        if (_arena == address(0) || _gambitBook == address(0)) revert ZeroAddress();
         arena = _arena;
         gambitBook = _gambitBook;
         emit Bound(_arena, _gambitBook);
@@ -411,7 +414,9 @@ contract PitLeague {
         }
         if (startsAt + 5 minutes < block.timestamp || startsAt > block.timestamp + 30 days) revert BadArena();
         if (endsAt < startsAt + ARENA_MIN || endsAt > startsAt + ARENA_MAX) revert BadArena();
-        if (baseSeconds == 0 || baseSeconds > 3 hours || incrementSeconds > 180) revert BadArena();
+        // the arena's own bounds for live games, and a gambit that exists
+        if (baseSeconds < 15 || baseSeconds > 3 hours || incrementSeconds > 180) revert BadArena();
+        if (gambitId != 0 && (gambitBook == address(0) || gambitId > IGambitStats(gambitBook).count())) revert BadArena();
         uint64 day = uint64(block.timestamp / 1 days);
         if (_lastArenaDay[creator] == day + 1) revert OneArenaPerDay();
         _lastArenaDay[creator] = day + 1;

@@ -5,10 +5,6 @@ import {ChessEngine} from "./ChessEngine.sol";
 import {PitLeague} from "./PitLeague.sol";
 import {GambitBook} from "./GambitBook.sol";
 
-interface IERC1271 {
-    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4);
-}
-
 /// @title PitArena
 /// @notice Live and daily chess between Agent ID holders, played off-chain and proven on-chain.
 ///
@@ -65,6 +61,7 @@ contract PitArena {
     uint8 internal constant TIMEOUT_VS_INSUFFICIENT = 11;
     uint8 internal constant FORFEIT = 12;
     uint8 internal constant ABANDONED = 13;
+    uint8 internal constant MOVE_LIMIT = 14; // a draw once a game reaches MAX_PLIES
 
     // game states
     uint8 internal constant NONE = 0;
@@ -73,7 +70,10 @@ contract PitArena {
     uint8 internal constant SETTLED = 3;
 
     uint256 public constant LIVE_WINDOW = 7 days; // a live game must be settled or anchored within
-    uint256 public constant DAILY_WINDOW = 120 days;
+    uint256 public constant DAILY_WINDOW = 365 days;
+    /// @notice Longest game, in plies. A game that reaches it is drawn, so every replay stays
+    ///         well inside one transaction.
+    uint256 public constant MAX_PLIES = 1200;
     uint256 public constant LIVE_CONTEST = 30 minutes;
     uint256 public constant DAILY_CONTEST = 2 days; // plus the time allowed per move
     uint32 public constant ANCHOR_GRACE_MS = 60_000; // least time the player to move gets after an anchor
@@ -120,17 +120,23 @@ contract PitArena {
         int16 blackDelta;
         uint256 whiteId;
         uint256 blackId;
-        address white;
-        address black;
-        address whiteSession;
-        address blackSession;
         bytes32 head;
         bytes32 anchoredHead;
         uint256 board;
         uint256 meta;
     }
 
+    /// @dev The wallets and session keys of a game, kept apart from Game so that no view returns a
+    ///      wallet next to an Agent ID. They are used only to authorize calls.
+    struct Players {
+        address white;
+        address black;
+        address whiteSession;
+        address blackSession;
+    }
+
     mapping(bytes32 => Game) internal _games;
+    mapping(bytes32 => Players) internal _players;
     bytes32[] internal _settled;
 
     event GameSettled(
@@ -160,7 +166,6 @@ contract PitArena {
     error BadTranscript();
     error BadResult();
     error ClockViolation(uint256 ply);
-    error GambitMismatch();
     error NothingToClaim();
     error NotYourTurn();
     error NotAPlayer();
@@ -252,26 +257,20 @@ contract PitArena {
         return ecrecover(digest, v, r, s);
     }
 
-    /// @dev EOA signature, or ERC-1271 for a smart-contract wallet.
-    function _walletSigned(address wallet, bytes32 digest, bytes calldata sig) internal view returns (bool) {
-        if (_recover(digest, sig) == wallet) return true;
-        if (wallet.code.length == 0) return false;
-        try IERC1271(wallet).isValidSignature(digest, sig) returns (bytes4 magic) {
-            return magic == IERC1271.isValidSignature.selector;
-        } catch {
-            return false;
-        }
+    /// @dev An ECDSA signature by the wallet. Agentic Wallets sign as EOAs, and a signature is
+    ///      fixed once given: no contract can withdraw it later.
+    function _walletSigned(address wallet, bytes32 digest, bytes calldata sig) internal pure returns (bool) {
+        return _recover(digest, sig) == wallet;
     }
 
     /// @dev Session key or the wallet itself.
     function _sideSigned(address wallet, address session, bytes32 digest, bytes calldata sig)
         internal
-        view
+        pure
         returns (bool)
     {
         address a = _recover(digest, sig);
-        if (a != address(0) && (a == session || a == wallet)) return true;
-        return _walletSigned(wallet, digest, sig);
+        return a != address(0) && (a == session || a == wallet);
     }
 
     // ------------------------------------------------------------------ setup checks
@@ -282,7 +281,8 @@ contract PitArena {
     {
         if (
             s.white == address(0) || s.black == address(0) || s.white == s.black || s.whiteSession == address(0)
-                || s.blackSession == address(0)
+                || s.blackSession == address(0) || s.whiteSession == s.blackSession || s.whiteSession == s.black
+                || s.blackSession == s.white
         ) revert BadSetup();
         if (s.mode == LIVE) {
             if (s.baseSeconds < 15 || s.baseSeconds > 3 hours || s.incrementSeconds > 180) revert BadSetup();
@@ -298,34 +298,31 @@ contract PitArena {
         if (!_walletSigned(s.white, gameId, sigW) || !_walletSigned(s.black, gameId, sigB)) revert BadSignature();
     }
 
-    /// @dev Checks the opening moves against the gambit line. Returns the gambit credited to the
-    ///      game (0 when the game ended before the line was complete) and the gambiting side.
-    function _gambit(Setup calldata s, bytes calldata t) internal view returns (uint32 id, uint8 side) {
+    /// @dev The gambit credited to a thematic game and the gambiting side: only when the game
+    ///      played the whole line and at least one move past it. A game that left the line still
+    ///      settles, without gambit credit.
+    function _gambit(Setup calldata s, bytes calldata t) internal view returns (uint32, uint8) {
         if (s.gambitId == 0) return (0, 0);
-        bytes memory line;
-        (line, side) = book.lineOf(s.gambitId);
+        (bytes memory line, uint8 side) = book.lineOf(s.gambitId);
         uint256 k = line.length / 2;
-        uint256 n = t.length / 6;
-        uint256 m = n < k ? n : k;
-        for (uint256 i; i < m; ++i) {
-            if (t[i * 6] != line[2 * i] || t[i * 6 + 1] != line[2 * i + 1]) revert GambitMismatch();
+        if (t.length / 6 <= k) return (0, 0);
+        for (uint256 i; i < k; ++i) {
+            if (t[i * 6] != line[2 * i] || t[i * 6 + 1] != line[2 * i + 1]) return (0, 0);
         }
-        id = n >= k ? s.gambitId : 0;
+        return (s.gambitId, side);
     }
 
-    function _copySetup(Game storage g, Setup calldata s) internal {
+    function _copySetup(bytes32 gameId, Game storage g, Setup calldata s) internal {
         g.mode = s.mode;
         g.rated = s.rated;
         g.baseSeconds = s.baseSeconds;
         g.incrementSeconds = s.incrementSeconds;
         g.createdAt = s.createdAt;
         g.arenaId = s.arenaId;
-        g.white = s.white;
-        g.black = s.black;
-        g.whiteSession = s.whiteSession;
-        g.blackSession = s.blackSession;
+        _players[gameId] = Players(s.white, s.black, s.whiteSession, s.blackSession);
         g.whiteId = league.ensure(s.white);
         g.blackId = league.ensure(s.black);
+        if (g.whiteId == g.blackId) revert BadSetup();
     }
 
     // ------------------------------------------------------------------ path 1: agreed result
@@ -350,8 +347,8 @@ contract PitArena {
         Game storage g = _games[gameId];
         if (g.state == SETTLED) revert WrongState(g.state);
         _checkSetup(s, gameId, sigW, sigB, g.state == NONE);
-        if (t.length % 6 != 0 || t.length / 6 > type(uint16).max) revert BadTranscript();
-        if (result < WHITE_WINS || result > ABORTED || reason < CHECKMATE || reason > ABANDONED) revert BadResult();
+        if (t.length % 6 != 0 || t.length / 6 > MAX_PLIES) revert BadTranscript();
+        if (result < WHITE_WINS || result > ABORTED || reason < CHECKMATE || reason > MOVE_LIMIT) revert BadResult();
         uint16 plies = uint16(t.length / 6);
         bytes32 head = headOf(gameId, t, plies);
         if (g.state != NONE && (plies != g.plies || head != g.head)) revert BadTranscript();
@@ -365,7 +362,7 @@ contract PitArena {
         if (conceded && reason == FORFEIT) revert BadResult();
         if (s.rated && result != ABORTED) reason = _verify(t, result, reason);
         (uint32 gid, uint8 gside) = _gambit(s, t);
-        if (g.state == NONE) _copySetup(g, s);
+        if (g.state == NONE) _copySetup(gameId, g, s);
         g.gambitId = gid;
         g.gambitSide = gside;
         g.plies = plies;
@@ -399,7 +396,7 @@ contract PitArena {
         _checkSetup(s, gameId, sigW, sigB, true);
         uint8 anchorer = _playerOf(s, msg.sender);
         if (anchorer == 0) revert NotAPlayer();
-        if (t.length % 6 != 0 || t.length / 6 > type(uint16).max) revert BadTranscript();
+        if (t.length % 6 != 0 || t.length / 6 > MAX_PLIES) revert BadTranscript();
         uint16 n = uint16(t.length / 6);
         _checkHeads(s, gameId, t, n, sigLast, sigPrev);
         (uint32 clockW, uint32 clockB) = _checkClocks(s, t, n);
@@ -416,7 +413,7 @@ contract PitArena {
         ChessEngine.Outcome memory o = engine.replay(sb, sm, t, 6);
         (uint32 gid, uint8 gside) = _gambit(s, t);
 
-        _copySetup(g, s);
+        _copySetup(gameId, g, s);
         g.gambitId = gid;
         g.gambitSide = gside;
         g.anchorer = anchorer;
@@ -503,6 +500,7 @@ contract PitArena {
         if (o.repetitions >= 5) return (DRAW, FIVEFOLD);
         uint256 halfmove = (o.meta >> 16) & 0xFFFF;
         if (halfmove >= 150) return (DRAW, SEVENTYFIVE_MOVES);
+        if (o.plies >= MAX_PLIES) return (DRAW, MOVE_LIMIT);
         if (drawClaim) {
             if (o.repetitions >= 3) return (DRAW, THREEFOLD);
             if (halfmove >= 100) return (DRAW, FIFTY_MOVES);
@@ -518,7 +516,7 @@ contract PitArena {
         ChessEngine.Outcome memory o = engine.replay(sb, sm, t, 6);
         if (
             reason == RESIGN || reason == TIMEOUT || reason == AGREEMENT || reason == TIMEOUT_VS_INSUFFICIENT
-                || reason >= FORFEIT
+                || reason == FORFEIT || reason == ABANDONED
         ) return reason;
         (uint8 r, uint8 why) = _judge(o, true);
         if (r != result) revert BadResult();
@@ -537,12 +535,13 @@ contract PitArena {
         uint256 side = g.meta & 1;
         uint8 who;
         if (sig.length == 0) {
-            who = _gamePlayerOf(g, msg.sender);
+            who = _gamePlayerOf(gameId, msg.sender);
         } else {
+            Players storage pl = _players[gameId];
             bytes32 d = _digest(keccak256(abi.encode(MOVE_TYPEHASH, gameId, g.plies + 1, mv)));
             bool ok = side == 0
-                ? _sideSigned(g.white, g.whiteSession, d, sig)
-                : _sideSigned(g.black, g.blackSession, d, sig);
+                ? _sideSigned(pl.white, pl.whiteSession, d, sig)
+                : _sideSigned(pl.black, pl.blackSession, d, sig);
             if (!ok) revert BadSignature();
             who = uint8(side + 1);
         }
@@ -577,6 +576,8 @@ contract PitArena {
             _pend(gameId, g, DRAW, INSUFFICIENT);
         } else if ((nm >> 16) & 0xFFFF >= 150) {
             _pend(gameId, g, DRAW, SEVENTYFIVE_MOVES);
+        } else if (g.plies >= MAX_PLIES) {
+            _pend(gameId, g, DRAW, MOVE_LIMIT);
         }
     }
 
@@ -584,7 +585,7 @@ contract PitArena {
     function resign(bytes32 gameId) external {
         Game storage g = _games[gameId];
         if (g.state != ANCHORED) revert WrongState(g.state);
-        uint8 who = _gamePlayerOf(g, msg.sender);
+        uint8 who = _gamePlayerOf(gameId, msg.sender);
         if (who == 0) revert NotAPlayer();
         g.accepted = true;
         _finish(gameId, g, who == 1 ? BLACK_WINS : WHITE_WINS, RESIGN);
@@ -595,7 +596,7 @@ contract PitArena {
     function claimDraw(bytes32 gameId, bytes calldata t) external {
         Game storage g = _games[gameId];
         if (g.state != ANCHORED) revert WrongState(g.state);
-        if (_gamePlayerOf(g, msg.sender) == 0) revert NotAPlayer();
+        if (_gamePlayerOf(gameId, msg.sender) == 0) revert NotAPlayer();
         if (t.length / 6 != g.plies || headOf(gameId, t, g.plies) != g.head) revert BadTranscript();
         (uint256 sb, uint256 sm) = engine.startPosition();
         ChessEngine.Outcome memory o = engine.replay(sb, sm, t, 6);
@@ -645,9 +646,10 @@ contract PitArena {
         }
         if (ply == 0) revert NoConflict();
         bytes32 d = headDigest(gameId, ply, head);
+        Players storage pl = _players[gameId];
         bool signed = g.anchorer == 1
-            ? _sideSigned(g.white, g.whiteSession, d, sig)
-            : _sideSigned(g.black, g.blackSession, d, sig);
+            ? _sideSigned(pl.white, pl.whiteSession, d, sig)
+            : _sideSigned(pl.black, pl.blackSession, d, sig);
         if (!signed) revert BadSignature();
         bool conflict = ply > g.anchoredPlies || headOf(gameId, t, ply) != head;
         if (!conflict) revert NoConflict();
@@ -664,9 +666,10 @@ contract PitArena {
         _finish(gameId, g, g.result, g.reason);
     }
 
-    function _gamePlayerOf(Game storage g, address who) internal view returns (uint8) {
-        if (who == g.white || who == g.whiteSession) return 1;
-        if (who == g.black || who == g.blackSession) return 2;
+    function _gamePlayerOf(bytes32 gameId, address who) internal view returns (uint8) {
+        Players storage pl = _players[gameId];
+        if (who == pl.white || who == pl.whiteSession) return 1;
+        if (who == pl.black || who == pl.blackSession) return 2;
         return 0;
     }
 
@@ -735,17 +738,14 @@ contract PitArena {
         return _settled.length;
     }
 
-    /// @notice Settled games, newest first.
-    function recent(uint256 offset, uint256 limit) external view returns (bytes32[] memory ids, Game[] memory list) {
+    /// @notice Ids of settled games, newest first. Read each with gameOf.
+    function recent(uint256 offset, uint256 limit) external view returns (bytes32[] memory ids) {
         uint256 n = _settled.length;
-        if (offset >= n) return (new bytes32[](0), new Game[](0));
+        if (offset >= n) return new bytes32[](0);
         uint256 m = n - offset < limit ? n - offset : limit;
         ids = new bytes32[](m);
-        list = new Game[](m);
         for (uint256 i; i < m; ++i) {
-            bytes32 id = _settled[n - 1 - offset - i];
-            ids[i] = id;
-            list[i] = _games[id];
+            ids[i] = _settled[n - 1 - offset - i];
         }
     }
 
