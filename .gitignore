@@ -7,3 +7,6 @@ node_modules/
 deployed.json
 .hq/
 SUBMIT.md
+contracts/deployed.local.json
+agent/proofs/
+proofs/

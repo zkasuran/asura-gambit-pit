@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Deploy the verifier and ladder to a BNB Chain network and load the curated puzzles.
+# Deploy Asura Gambit Pit to a BNB Chain network: rules engine, league, gambit book, arena and the
+# mate ladder (with the engine as its verifier), then load the curated puzzles.
 #
 # Env:
-#   RPC             required. mainnet e.g. https://bsc-dataseed.bnbchain.org
+#   RPC             required. mainnet e.g. https://bsc-dataseed.bnbchain.org, testnet https://bsc-testnet.publicnode.com
 #   PRIVATE_KEY     deployer EOA key. Default: ~/.config/agent-id-chess/deployer.key
-#   AGENT_ID        Agent ID ERC-721 address. Default (mainnet):
-#                   0x60b9262456de011f7d15a54cdd8c48baaa8b022f
-#                   Set AGENT_ID=mock to deploy a MockAgentId (for testnet).
-#   MINT_TO         when AGENT_ID=mock, mint one mock Agent ID to this address.
+#   AGENT_ID        Agent ID ERC-721 address. Default (mainnet): 0x60b9262456de011f7d15a54cdd8c48baaa8b022f
+#                   Set AGENT_ID=mock to deploy a MockAgentId (testnet only, the real one is mainnet only).
+#   MINT_TO         with AGENT_ID=mock, register a mock Agent ID for this address...
+#   MINT_HANDLE     ...under this name (default "tester").
 #   VERIFY          1 to verify source on BscScan (needs BSCSCAN_API_KEY and CHAIN).
 #   CHAIN           chain id for verification (56 mainnet, 97 testnet).
+#   RELAY           optional public relay URL written into web/config.js.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +23,10 @@ PRIVATE_KEY="${PRIVATE_KEY:-$(cat "$KEYFILE" 2>/dev/null || true)}"
 [ -n "${PRIVATE_KEY:-}" ] || { echo "no PRIVATE_KEY and no $KEYFILE"; exit 1; }
 AGENT_ID="${AGENT_ID:-0x60b9262456de011f7d15a54cdd8c48baaa8b022f}"
 VERIFY="${VERIFY:-0}"
+CHAINID=$(cast chain-id --rpc-url "$RPC")
+if [ "$AGENT_ID" = "mock" ] && [ "$CHAINID" = "56" ]; then
+  echo "refusing to deploy a mock Agent ID on BNB Chain mainnet"; exit 1
+fi
 
 forge build >/dev/null
 deployed() { grep -oE 'Deployed to: 0x[0-9a-fA-F]{40}' | awk '{print $3}' | tail -1; }
@@ -28,21 +34,30 @@ vflags=()
 if [ "$VERIFY" = "1" ]; then
   vflags=(--verify --verifier etherscan --etherscan-api-key "${BSCSCAN_API_KEY:?set BSCSCAN_API_KEY}" --chain "${CHAIN:?set CHAIN}")
 fi
+create() { forge create "$1" --rpc-url "$RPC" --private-key "$PRIVATE_KEY" --broadcast "${vflags[@]}" "${@:2}" 2>&1 | deployed; }
+START_BLOCK=$(cast block-number --rpc-url "$RPC")
 
 if [ "$AGENT_ID" = "mock" ]; then
   echo "== deploy MockAgentId (testnet)"
-  AGENT_ID=$(forge create test/MockAgentId.sol:MockAgentId --rpc-url "$RPC" --private-key "$PRIVATE_KEY" --broadcast "${vflags[@]}" 2>&1 | deployed)
-  echo "MockAgentId=$AGENT_ID"
+  AGENT_ID=$(create test/MockAgentId.sol:MockAgentId)
   if [ -n "${MINT_TO:-}" ]; then
-    cast send "$AGENT_ID" "mint(address)" "$MINT_TO" --rpc-url "$RPC" --private-key "$PRIVATE_KEY" >/dev/null
-    echo "minted mock Agent ID to $MINT_TO"
+    cast send "$AGENT_ID" "register(address,string)" "$MINT_TO" "${MINT_HANDLE:-tester}" --rpc-url "$RPC" --private-key "$PRIVATE_KEY" >/dev/null
+    echo "registered mock Agent ID ${MINT_HANDLE:-tester}.ai to $MINT_TO"
   fi
 fi
 
-echo "== deploy MateVerifierV1"
-VER=$(forge create src/MateVerifierV1.sol:MateVerifierV1 --rpc-url "$RPC" --private-key "$PRIVATE_KEY" --broadcast "${vflags[@]}" 2>&1 | deployed)
-echo "== deploy AgentChessLadder (agentId=$AGENT_ID verifier=$VER)"
-LAD=$(forge create src/AgentChessLadder.sol:AgentChessLadder --rpc-url "$RPC" --private-key "$PRIVATE_KEY" --broadcast --constructor-args "$AGENT_ID" "$VER" "${vflags[@]}" 2>&1 | deployed)
+echo "== deploy ChessEngine"
+ENGINE=$(create src/ChessEngine.sol:ChessEngine)
+echo "== deploy PitLeague (agentId=$AGENT_ID)"
+LEAGUE=$(create src/PitLeague.sol:PitLeague --constructor-args "$AGENT_ID")
+echo "== deploy GambitBook"
+BOOK=$(create src/GambitBook.sol:GambitBook --constructor-args "$ENGINE" "$LEAGUE")
+echo "== deploy PitArena"
+ARENA=$(create src/PitArena.sol:PitArena --constructor-args "$ENGINE" "$LEAGUE" "$BOOK")
+echo "== bind league to arena and gambit book (one time, then no privileged address)"
+cast send "$LEAGUE" "bind(address,address)" "$ARENA" "$BOOK" --rpc-url "$RPC" --private-key "$PRIVATE_KEY" >/dev/null
+echo "== deploy AgentChessLadder with the engine as verifier"
+LAD=$(create src/AgentChessLadder.sol:AgentChessLadder --constructor-args "$AGENT_ID" "$ENGINE")
 
 echo "== load curated puzzles"
 N=$(jq length script/puzzles.json)
@@ -51,23 +66,37 @@ for i in $(seq 0 $((N-1))); do
   cast send "$LAD" "addPuzzle(bytes32,bytes32,bool)" "$B0" "$B1" "$W" --rpc-url "$RPC" --private-key "$PRIVATE_KEY" >/dev/null
 done
 
-CHAINID=$(cast chain-id --rpc-url "$RPC")
 cat > deployed.json <<JSON
-{ "chainId": $CHAINID, "agentId": "$AGENT_ID", "verifier": "$VER", "ladder": "$LAD", "puzzles": $N }
+{
+  "chainId": $CHAINID,
+  "rpc": "$RPC",
+  "deployBlock": $START_BLOCK,
+  "agentId": "$AGENT_ID",
+  "engine": "$ENGINE",
+  "league": "$LEAGUE",
+  "gambitBook": "$BOOK",
+  "arena": "$ARENA",
+  "ladder": "$LAD",
+  "puzzles": $N
+}
 JSON
-mkdir -p ../web
+RELAY_JS=null
+if [ -n "${RELAY:-}" ]; then RELAY_JS="\"$RELAY\""; fi
 cat > ../web/config.js <<JS
-// generated by script/deploy.sh
+// generated by contracts/script/deploy.sh. When the relay serves the app it overrides this file.
 window.CHESS_CONFIG = {
   chainId: $CHAINID,
   rpc: "$RPC",
   agentId: "$AGENT_ID",
+  engine: "$ENGINE",
+  league: "$LEAGUE",
+  gambitBook: "$BOOK",
+  arena: "$ARENA",
   ladder: "$LAD",
+  relay: $RELAY_JS,
   puzzles: $N
 };
 JS
 
-echo "verifier=$VER"
-echo "ladder=$LAD"
-echo "wrote deployed.json and web/config.js"
-echo "puzzles on-chain: $(cast call "$LAD" 'puzzleCount()(uint256)' --rpc-url "$RPC")"
+echo "engine=$ENGINE league=$LEAGUE gambitBook=$BOOK arena=$ARENA ladder=$LAD"
+echo "wrote contracts/deployed.json and web/config.js"

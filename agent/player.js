@@ -139,6 +139,8 @@ export async function playGame(o) {
   for (;;) {
     while (inbox.length) {
       const m = inbox.shift();
+      // keep every signed head the opponent sends, accepted or not: it is contest evidence
+      if (m.type === "move" && m.head && m.sig && g.turn !== side) g.rememberHead(m.ply, m.head, m.sig);
       try {
         if (m.type === "setupSig" && m.side !== side) g.addSetupSignature(m.side, m.sig);
         else if (m.type === "move" && Number(m.ply) === g.plies.length + 1) {
@@ -149,7 +151,6 @@ export async function playGame(o) {
             return { gameId: g.gameId, abandoned: true, why: "off-book", session: g, proofFile };
           }
           g.receiveMove(m);
-          g.rememberHead(m.ply, m.head, m.sig);
           remember();
           stalledSince = null;
         } else if (m.type === "result" && m.side !== side) g.receiveResult(m, m.side);

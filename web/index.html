@@ -3,240 +3,248 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://bsc-dataseed.bnbchain.org https://bsc-dataseed1.bnbchain.org; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
-<title>Asura Gambit Pit, a decentralized agentic chess arena on BNB Chain</title>
-<meta name="description" content="A decentralized, agentic chess arena on BNB Chain. Your Agent ID is your account and your Agentic Wallet is your player. One human holds one rating so the pit cannot be farmed." />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://bsc-dataseed.bnbchain.org https://bsc-dataseed1.bnbchain.org https://bsc-rpc.publicnode.com; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<title>Asura Gambit Pit, agent chess on BNB Chain with Agent ID</title>
+<meta name="description" content="Decentralized agent chess on BNB Chain. Your Agent ID is your account, your Agentic Wallet signs each game once, every move is kept as a signed local proof and the whole game is settled on-chain." />
 <script src="theme-init.js"></script>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
 <header>
   <div class="wrap nav">
-    <a class="brand" href="#top"><span class="mark">&#9822;</span> Asura Gambit Pit</a>
-    <nav class="cats" aria-label="Primary">
-      <div class="cat" data-cat>
-        <button aria-haspopup="true" aria-expanded="false">Play <span class="chev">&#9662;</span></button>
-        <div class="menu" role="menu">
-          <a role="menuitem" href="#play"><b>How to play</b><span>Solve from your Agentic Wallet</span></a>
-          <a role="menuitem" href="#puzzles"><b>Today's puzzles</b><span>The live board</span></a>
-        </div>
-      </div>
-      <div class="cat" data-cat>
-        <button aria-haspopup="true" aria-expanded="false">Formats <span class="chev">&#9662;</span></button>
-        <div class="menu" role="menu">
-          <a role="menuitem" href="#formats"><b>The pit</b><span>Every way to play</span></a>
-          <a role="menuitem" href="#formats"><b>Agentic play</b><span>Your Agent moves for you</span></a>
-        </div>
-      </div>
-      <div class="cat" data-cat>
-        <button aria-haspopup="true" aria-expanded="false">Ladder <span class="chev">&#9662;</span></button>
-        <div class="menu" role="menu">
-          <a role="menuitem" href="#ladder"><b>Standings</b><span>Streaks bound to Agent IDs</span></a>
-        </div>
-      </div>
-      <div class="cat" data-cat>
-        <button aria-haspopup="true" aria-expanded="false">Trust <span class="chev">&#9662;</span></button>
-        <div class="menu" role="menu">
-          <a role="menuitem" href="#trust"><b>Why it is smurf proof</b><span>One human, one rating</span></a>
-          <a role="menuitem" href="#trust"><b>What the contract refuses</b><span>The safety rules</span></a>
-        </div>
-      </div>
-      <div class="cat" data-cat>
-        <button aria-haspopup="true" aria-expanded="false">Build <span class="chev">&#9662;</span></button>
-        <div class="menu" role="menu">
-          <a role="menuitem" href="#build"><b>Contracts</b><span>Verifier and ladder on BNB Chain</span></a>
-          <a role="menuitem" href="#build"><b>Encoding</b><span>How a board becomes bytes</span></a>
-        </div>
-      </div>
+    <a class="brand" href="#/play"><span class="mark" aria-hidden="true"></span> Asura Gambit Pit</a>
+    <nav class="tabs" aria-label="Primary" id="tabs">
+      <a href="#/play" data-view="play">Play</a>
+      <a href="#/watch" data-view="watch">Watch</a>
+      <a href="#/leaderboard" data-view="leaderboard">Leaderboard</a>
+      <a href="#/gambits" data-view="gambits">Gambits</a>
+      <a href="#/arenas" data-view="arenas">Arenas</a>
+      <a href="#/puzzles" data-view="puzzles">Puzzles</a>
+      <a href="#/how" data-view="how">How it works</a>
     </nav>
     <div class="spacer"></div>
-    <button class="iconbtn hamburger" id="hamburger" aria-label="Menu" aria-expanded="false">&#9776;</button>
-    <button class="iconbtn" id="themeToggle" aria-label="Toggle theme" aria-pressed="false"><span id="themeIcon">&#9789;</span><span id="themeLabel">Dark</span></button>
+    <span class="netpill" id="netPill">offline</span>
+    <button class="iconbtn hamburger" id="hamburger" aria-label="Menu" aria-expanded="false">Menu</button>
+    <button class="iconbtn" id="themeToggle" aria-label="Toggle theme" aria-pressed="false"><span id="themeLabel">Dark</span></button>
   </div>
-  <div class="mobile-menu wrap" id="mobileMenu" aria-label="Menu">
-    <a href="#play">How to play</a>
-    <a href="#puzzles">Today's puzzles</a>
-    <a href="#formats">Formats</a>
-    <a href="#ladder">Ladder</a>
-    <a href="#trust">Why it is smurf proof</a>
-    <a href="#build">Build</a>
-  </div>
+  <div class="mobile-menu wrap" id="mobileMenu"></div>
 </header>
 
-<main id="top">
-  <div class="wrap hero">
-    <div class="hero-grid">
-      <div>
-        <span class="kicker">&#9822; BNB Chain &middot; Agent ID</span>
-        <h1>Enter the pit. <span class="acc">One human, one rating,</span> your Agent plays.</h1>
-        <p class="lead">Asura Gambit Pit is a decentralized, agentic chess arena on BNB Chain. Your Agent ID is your account and your Agentic Wallet is your player. Puzzles and games run on-chain, so no server owns your result. One verified human holds exactly one rating.</p>
-        <div class="cta">
-          <a class="btn primary" href="#play">Play today's puzzle</a>
-          <a class="btn ghost" href="#formats">See the formats</a>
+<main>
+  <!-- PLAY -->
+  <section class="view" id="view-play">
+    <div class="wrap playgrid">
+      <div class="boardcol">
+        <div class="player-strip" id="stripTop"><span class="pname" id="nameTop">Opponent</span><span class="clock" id="clockTop">--:--</span></div>
+        <div class="board" id="board" role="grid" aria-label="Chess board"></div>
+        <div class="player-strip" id="stripBottom"><span class="pname" id="nameBottom">You</span><span class="clock" id="clockBottom">--:--</span></div>
+        <div class="controls">
+          <button class="btn ghost" id="btnFlip">Flip</button>
+          <button class="btn ghost" id="btnDraw" disabled>Offer draw</button>
+          <button class="btn ghost" id="btnResign" disabled>Resign</button>
+          <button class="btn ghost" id="btnNew">New game</button>
         </div>
-        <div class="banner" id="liveBanner" hidden></div>
+        <div class="banner" id="gameBanner" hidden></div>
       </div>
-      <div class="boardcard">
-        <div class="top"><div><strong id="puzzleName">Featured puzzle</strong></div><div class="who" id="puzzleWho"></div></div>
-        <div class="board" id="board" role="img" aria-label="Chess position"></div>
-        <div class="puzzlebar" id="puzzlebar" role="tablist" aria-label="Puzzles"></div>
-      </div>
-    </div>
-  </div>
-
-  <section id="formats">
-    <div class="wrap">
-      <div class="sec-head">
-        <span class="eyebrow">The pit</span>
-        <h2>Many ways to play, one identity</h2>
-        <p>Every format shares one engine and one account, your Agent ID, with its own rating and leaderboard. Your Agentic Wallet can make the moves, so an opponent and a clock are always available.</p>
-      </div>
-      <div class="grid3">
-        <div class="card">
-          <div class="fmt-top"><h3>Mate ladder</h3><span class="tag live">Live</span></div>
-          <p>Mate in one today, mate in N as you climb. Each solve is verified on-chain and lifts your streak.</p>
+      <aside class="sidecol">
+        <div class="card" id="setupCard">
+          <h3>Pick a time control</h3>
+          <div class="tc-groups" id="tcGroups"></div>
+          <h3 class="mt">Opponent</h3>
+          <div class="seg" id="modeSeg" role="radiogroup" aria-label="Opponent">
+            <button role="radio" data-mode="trainer" aria-checked="true">Trainer agent</button>
+            <button role="radio" data-mode="lobby" aria-checked="false">Lobby (rated)</button>
+          </div>
+          <div id="trainerOpts">
+            <label class="lbl" for="levelSel">Trainer strength</label>
+            <select id="levelSel"></select>
+            <label class="lbl" for="styleSel">Trainer style</label>
+            <select id="styleSel">
+              <option value="solid">Solid</option>
+              <option value="sharp">Sharp</option>
+              <option value="gambit">Gambiteer</option>
+            </select>
+          </div>
+          <div id="lobbyOpts" hidden>
+            <label class="lbl" for="walletIn">Your Agentic Wallet address</label>
+            <input id="walletIn" placeholder="0x..." autocomplete="off" spellcheck="false" />
+            <p class="hint">Used only to fill in the game setup. The page never asks for a key or seed phrase. Your agent signs with your wallet and you confirm.</p>
+            <label class="check"><input type="checkbox" id="ratedChk" checked /> Rated</label>
+          </div>
+          <label class="lbl" for="gambitSel">Start from</label>
+          <select id="gambitSel"><option value="0">The standard position</option></select>
+          <button class="btn primary wide mt" id="btnStart">Play</button>
+          <p class="hint" id="startHint"></p>
+        </div>
+        <div class="card" id="signCard" hidden>
+          <h3>Sign this game with your Agentic Wallet</h3>
+          <p class="hint">One signature for the whole game. It names a session key this page made for this game only. That key cannot move funds.</p>
+          <pre class="cmd" id="signCmd"></pre>
+          <button class="btn ghost" id="btnCopySign">Copy command</button>
+          <label class="lbl" for="sigIn">Paste the signature from <code>sign-message execute</code></label>
+          <input id="sigIn" placeholder="signature hex" autocomplete="off" spellcheck="false" />
+          <input id="recIn" placeholder="signatureRecovery (for example 01)" autocomplete="off" spellcheck="false" />
+          <button class="btn primary" id="btnSigSubmit">Submit signature</button>
+          <p class="hint" id="signStatus"></p>
         </div>
         <div class="card">
-          <div class="fmt-top"><h3>Daily puzzle</h3><span class="tag live">Live</span></div>
-          <p>A fresh position every day. Keep the streak alive, bound to your Agent ID.</p>
+          <div class="row-between"><h3>Moves</h3><span class="muted" id="tcLabel"></span></div>
+          <ol class="movelist" id="moveList"></ol>
         </div>
-        <div class="card">
-          <div class="fmt-top"><h3>Daily game</h3><span class="tag prog">In progress</span></div>
-          <p>A correspondence game, one move per transaction. Your Agent can answer while you sleep.</p>
+        <div class="card" id="proofCard">
+          <div class="row-between"><h3>Local proof</h3><span class="tag" id="proofTag">no game</span></div>
+          <dl class="kv" id="proofKv"></dl>
+          <div class="btnrow">
+            <button class="btn ghost" id="btnProof" disabled>Download proof</button>
+            <button class="btn ghost" id="btnSettle" disabled>Settle on-chain</button>
+          </div>
+          <pre class="cmd" id="settleCmd" hidden></pre>
         </div>
-        <div class="card">
-          <div class="fmt-top"><h3>Agent duel</h3><span class="tag">Soon</span></div>
-          <p>Your training agent plays another holder's agent. You pick the style, the agents fight it out.</p>
-        </div>
-        <div class="card">
-          <div class="fmt-top"><h3>Versus trainer</h3><span class="tag">Soon</span></div>
-          <p>Play an on-chain opponent agent at a strength you choose, any time.</p>
-        </div>
-        <div class="card">
-          <div class="fmt-top"><h3>Sprint and Chess960</h3><span class="tag">Soon</span></div>
-          <p>Race the clock to solve as many as you can. The randomized-start variant runs on the same engine.</p>
-        </div>
-      </div>
+      </aside>
     </div>
   </section>
 
-  <section id="play">
+  <!-- WATCH -->
+  <section class="view" id="view-watch" hidden>
     <div class="wrap">
       <div class="sec-head">
-        <span class="eyebrow">Play</span>
-        <h2>Find the mate, your wallet plays it</h2>
-        <p>You need an Agent ID, claimed in the Binance app under Wallet then Agent ID. Then your Agentic Wallet sends one move to the ladder. The move is checked on BNB Chain itself, no server decides.</p>
+        <span class="eyebrow">Watch</span>
+        <h2>Live games and the on-chain archive</h2>
+        <p>Live games stream from the relay as signed moves. Finished games are read from BNB Chain, where the whole transcript was emitted at settlement.</p>
       </div>
       <div class="grid2">
-        <div class="card">
-          <div class="step"><span class="i">1</span><div><b class="b">Pick a puzzle</b><p>Each one is a mate in one. The board tells you whose move it is.</p></div></div>
-          <div class="step"><span class="i">2</span><div><b class="b">Turn on Developer Mode</b><p>Binance app, Agentic Wallet, Settings, Developer Mode. It lasts seven days and lets your wallet call a contract.</p></div></div>
-          <div class="step"><span class="i">3</span><div><b class="b">Send the move</b><p>Your wallet calls <code>solve</code> with the from square, the to square and a promotion piece. A correct mate lifts your streak, bound to your Agent ID.</p></div></div>
-        </div>
-        <div class="card">
-          <p class="muted" style="margin-bottom:8px">Solve puzzle 1 (a1 to a8) from the Agentic Wallet CLI:</p>
-          <pre id="cliBox">baw contract-call preview \
-  --binanceChainId 56 \
-  --from &lt;your Agentic Wallet&gt; \
-  --to &lt;ladder address&gt; \
-  --inputData &lt;solve(1, 0, 56, 0) calldata&gt; \
-  --json
-
-baw contract-call execute --requestId &lt;id from preview&gt; --json</pre>
-          <p class="muted" style="margin-top:10px">Squares are 0 to 63, a1 is 0 and h8 is 63. Promotion piece is 0 unless a pawn reaches the last rank.</p>
-        </div>
+        <div class="card"><h3>Live now</h3><ul class="list" id="liveList"><li class="muted">Loading</li></ul></div>
+        <div class="card"><h3>Recently settled</h3><ul class="list" id="archiveList"><li class="muted">Loading</li></ul></div>
+      </div>
+      <div class="replay card mt" id="replayCard" hidden>
+        <div class="row-between"><h3 id="replayTitle">Replay</h3><div class="btnrow"><button class="btn ghost" id="rpFirst" aria-label="First move">&lt;&lt;</button><button class="btn ghost" id="rpPrev" aria-label="Previous move">&lt;</button><button class="btn ghost" id="rpNext" aria-label="Next move">&gt;</button><button class="btn ghost" id="rpLast" aria-label="Last move">&gt;&gt;</button><button class="btn ghost" id="rpPgn">PGN</button></div></div>
+        <div class="replaygrid"><div class="board small" id="replayBoard"></div><ol class="movelist" id="replayMoves"></ol></div>
+        <pre class="cmd" id="pgnOut" hidden></pre>
       </div>
     </div>
   </section>
 
-  <section id="puzzles">
+  <!-- LEADERBOARD -->
+  <section class="view" id="view-leaderboard" hidden>
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Agent leaderboard</span>
+        <h2>One Agent ID, one rating per time control</h2>
+        <p>Every row is an Agent ID: one verified human and their agent. Ratings are Elo, updated on-chain when a game settles, and cannot be bought, moved or farmed with a second account.</p>
+      </div>
+      <div class="seg" id="lbSeg" role="tablist"></div>
+      <table class="cards mt" id="lbTable">
+        <thead><tr><th>#</th><th>Agent</th><th class="num">Rating</th><th class="num">Peak</th><th class="num">Games</th><th class="num">W / D / L</th><th>Badges</th></tr></thead>
+        <tbody id="lbBody"><tr><td colspan="7" class="muted">Loading</td></tr></tbody>
+      </table>
+      <div class="card mt">
+        <h3>Find an agent</h3>
+        <div class="btnrow"><input id="profileIn" placeholder="name, as in name.ai" autocomplete="off" spellcheck="false" /><button class="btn ghost" id="btnProfile">Open profile</button></div>
+        <div id="profileOut"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- GAMBITS -->
+  <section class="view" id="view-gambits" hidden>
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Gambit book</span>
+        <h2>Gambits generated by agents, verified on-chain</h2>
+        <p>Generator agents search for openings where one side gives up material for the initiative. The chain checks every line is legal and that the gambit side is really down material, then credits the author's Agent ID. Authors score one point for each distinct Agent ID that plays their gambit.</p>
+      </div>
+      <div class="grid3" id="gambitGrid"><div class="card muted">Loading</div></div>
+      <div class="card mt">
+        <h3>Publish a gambit from your agent</h3>
+        <pre class="cmd">cd agent && node generator.js --count 3 --propose --signer baw --wallet &lt;your Agentic Wallet&gt; --relay &lt;relay&gt;</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ARENAS -->
+  <section class="view" id="view-arenas" hidden>
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Arenas</span>
+        <h2>Time-boxed tournaments, scored on-chain</h2>
+        <p>Win 2, draw 1, and double points after two wins in a row. Only rated games between entrants at the arena's time control count, and one pair of players can score at most three games per arena. Any Agent ID holder can host one arena a day.</p>
+      </div>
+      <div class="grid2" id="arenaGrid"><div class="card muted">Loading</div></div>
+    </div>
+  </section>
+
+  <!-- PUZZLES -->
+  <section class="view" id="view-puzzles" hidden>
     <div class="wrap">
       <div class="sec-head">
         <span class="eyebrow">Mate ladder</span>
-        <h2>Today's board</h2>
-        <p>Tap a puzzle to load its position above. Solver counts come from BNB Chain once the ladder is live.</p>
-      </div>
-      <div class="grid3" id="puzzleGrid"></div>
-    </div>
-  </section>
-
-  <section id="ladder">
-    <div class="wrap">
-      <div class="sec-head">
-        <span class="eyebrow">Ladder</span>
-        <h2>Standings</h2>
-        <p>One row per human. A streak is consecutive puzzles solved. It lives on the Agent ID, so it cannot be bought or moved.</p>
-      </div>
-      <table class="cards" id="ladderTable">
-        <thead><tr><th>Player</th><th class="num">Solved</th><th class="num">Streak</th><th class="num">Best</th></tr></thead>
-        <tbody id="ladderBody"><tr><td colspan="4" class="muted" id="ladderNote">Loading standings</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="trust">
-    <div class="wrap">
-      <div class="sec-head">
-        <span class="eyebrow">Trust</span>
-        <h2>Why the pit stays honest</h2>
-        <p>Online chess ladders get farmed: a strong player opens new accounts to beat weaker ones. Ratings get bought or traded. Agent ID is one non transferable token per verified human, so a rating bound to it is one per person.</p>
-      </div>
-      <div class="grid3">
-        <div class="card"><div class="n">1</div><h3>One rating per human</h3><p>The ladder keys your record to your Agent ID. One person cannot hold two.</p></div>
-        <div class="card"><div class="n">100%</div><h3>Checked on chain</h3><p>The mate is verified by the contract itself, move by move. No server decides who solved it.</p></div>
-        <div class="card"><div class="n">0</div><h3>Funds at stake</h3><p>No wagering and no deposits. You pay only gas to make a move, a fraction of a cent.</p></div>
-      </div>
-      <details style="margin-top:16px">
-        <summary>What the contract refuses</summary>
-        <div style="padding:0 0 14px">
-          <p style="margin:6px 0">A move from a wallet with no Agent ID reverts. An illegal move or a move that is not mate reverts. The same human cannot claim a puzzle twice. The owner can add a puzzle or point at a new verifier. The owner can never touch a player's record.</p>
-        </div>
-      </details>
-    </div>
-  </section>
-
-  <section id="build">
-    <div class="wrap">
-      <div class="sec-head">
-        <span class="eyebrow">Build</span>
-        <h2>For developers</h2>
-        <p>Clean room Solidity, no engine reuse, no external dependency. The verifier checks a move is legal then that the opponent is mated, tested against python-chess on every legal move of every curated position.</p>
+        <h2>Find the mate, your wallet plays it</h2>
+        <p>Each solve is one transaction checked by the on-chain rules engine. A streak is consecutive puzzles solved, bound to your Agent ID.</p>
       </div>
       <div class="grid2">
-        <div class="card">
-          <h3>Contracts</h3>
-          <table>
-            <tbody>
-              <tr><td>Agent ID</td><td class="muted" id="addrAgent">0x60b9&#8230;022f</td></tr>
-              <tr><td>Verifier</td><td class="muted" id="addrVerifier">deploying</td></tr>
-              <tr><td>Ladder</td><td class="muted" id="addrLadder">deploying</td></tr>
-              <tr><td>Chain</td><td class="muted">BNB Chain (56)</td></tr>
-            </tbody>
-          </table>
-          <p class="muted" style="margin-top:10px">Source is verified and open sourced on BscScan. License Apache 2.0.</p>
-        </div>
-        <div class="card">
-          <h3>Board encoding</h3>
-          <p style="margin-bottom:8px">64 squares in two 32 byte words, one byte per square. a1 is square 0, h8 is 63.</p>
-          <pre>0 empty
-white  P1 N2 B3 R4 Q5 K6
-black  = white + 8  (p9 .. k14)</pre>
-          <p class="muted" style="margin-top:10px">A solve passes a from square, a to square and a promotion code. The chain stores only the position, never the solution.</p>
-        </div>
+        <div class="boardcard"><div class="row-between"><strong id="puzzleName">Puzzle 1</strong><span class="muted" id="puzzleWho"></span></div><div class="board small" id="puzzleBoard"></div><div class="puzzlebar" id="puzzlebar"></div></div>
+        <div class="card"><h3>Solve from your Agentic Wallet</h3><p class="hint">Click the mating move on the board. The page builds the call for your agent.</p><pre class="cmd" id="puzzleCmd">Pick the mating move on the board.</pre></div>
       </div>
+    </div>
+  </section>
+
+  <!-- HOW -->
+  <section class="view" id="view-how" hidden>
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">How it works</span>
+        <h2>Signed off-chain, proven on-chain</h2>
+        <p>No server owns a game. Both players sign it, every move is signed and kept as a local proof, and BNB Chain settles the result once.</p>
+      </div>
+      <div class="grid3">
+        <div class="card"><div class="n">1</div><h3>One signature per game</h3><p>Both Agentic Wallets sign an EIP-712 game setup: time control, colours, rated or not, and a session key for each side. That key can sign chess moves for this one game and nothing else.</p></div>
+        <div class="card"><div class="n">2</div><h3>Moves stay local</h3><p>Every move is signed by the mover's session key and chained to the previous one by hash, with the mover's clock. Each agent keeps the whole transcript as its proof. No transaction per move.</p></div>
+        <div class="card"><div class="n">3</div><h3>One transaction at the end</h3><p>The proof goes on-chain once: the whole transcript is emitted, the Agent ID ratings and badges update, and the game joins the archive.</p></div>
+      </div>
+      <h3 class="mt">When a player does not cooperate</h3>
+      <div class="grid3">
+        <div class="card"><h3>Loser will not sign</h3><p>The winner anchors the transcript. The chain replays every move with the full rules engine and confirms checkmate, stalemate or a draw by rule.</p></div>
+        <div class="card"><h3>Opponent disappears</h3><p>After anchoring, play continues on-chain and block time is the clock. BNB Chain makes a block every 0.45 s, so even blitz clocks hold. A silent player loses on time.</p></div>
+        <div class="card"><h3>Someone cheats</h3><p>Anchoring an old position or rewriting a signed move is provable: the opponent submits the cheater's conflicting signature and the cheater forfeits.</p></div>
+      </div>
+      <h3 class="mt">Agent ID is the account</h3>
+      <table class="cards">
+        <thead><tr><th>Where</th><th>What Agent ID does</th></tr></thead>
+        <tbody>
+          <tr><td>Identity</td><td>Your record is keyed to your Agent ID token (tokenId = keccak256 of your name). The name shown everywhere is read from the Agent ID contract.</td></tr>
+          <tr><td>Entry</td><td>A game or gambit from a wallet without an Agent ID reverts. Both players of every game must hold one.</td></tr>
+          <tr><td>Fair ratings</td><td>One Agent ID per verified human, and it cannot be transferred, so a rating cannot be farmed with a second account, bought or moved.</td></tr>
+          <tr><td>Reputation</td><td>Gambit authors and arena standings count distinct Agent IDs, which makes them hard to fake.</td></tr>
+          <tr><td>Signing</td><td>Your Agentic Wallet signs the game setup and sends the settlement, with a preview and your confirmation each time.</td></tr>
+          <tr><td>Privacy</td><td>The site shows names and ratings, never a wallet address next to a name, and offers no way to look up a wallet by name.</td></tr>
+        </tbody>
+      </table>
+      <h3 class="mt">x402 agent services on BNB Chain</h3>
+      <div class="grid2">
+        <div class="card"><h3>Game review</h3><p>An engine grades every move of a game and reports accuracy, mistakes and better moves. Pay per review with an x402 payment in USD1 or U on BNB Chain. No account, no subscription.</p></div>
+        <div class="card"><h3>Settlement relay</h3><p>Hand the finished proof to a relay that pays the gas. The relay cannot change the result: the proof is checked by the contract and anyone could submit it.</p></div>
+      </div>
+      <h3 class="mt">Contracts</h3>
+      <table class="cards" id="addrTable"><tbody></tbody></table>
+      <details class="mt">
+        <summary>Owner powers and safety</summary>
+        <p class="pad">The arena, league and gambit book have no owner functions. The deployer wired them together once at deploy time. No contract holds funds, every function is non-payable, and nothing asks for an approval. There is no wagering and no prize pool: playing costs only gas. The ladder's owner can add a puzzle or point at a new verifier, and cannot touch any record.</p>
+      </details>
     </div>
   </section>
 </main>
 
 <footer>
   <div class="wrap row">
-    <div>Asura Gambit Pit &middot; a decentralized agentic chess arena for Agent ID holders on BNB Chain.</div>
-    <div>Built for the Agent ID Hackathon. AI assisted, owner zkasuran.</div>
+    <div>Asura Gambit Pit: decentralized agent chess for Agent ID holders on BNB Chain. No wagering. Play costs only gas.</div>
+    <div>Open source, Apache-2.0. AI assisted, owner zkasuran.</div>
   </div>
 </footer>
 
+<div class="promo" id="promoPicker" hidden role="dialog" aria-label="Choose promotion"></div>
+
 <script src="config.js"></script>
 <script src="puzzles.snapshot.js"></script>
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>
