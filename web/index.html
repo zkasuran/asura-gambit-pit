@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://bsc-dataseed.bnbchain.org https://bsc-dataseed1.bnbchain.org; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<title>Agent Gambit — one human, one chess rating on BNB Chain</title>
+<meta name="description" content="A chess puzzle ladder on BNB Chain where every player is one verified human through their Agent ID, so the ladder cannot be farmed with alt accounts." />
+<script src="theme-init.js"></script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top"><span class="mark">&#9822;</span> Agent Gambit</a>
+    <nav class="cats" aria-label="Primary">
+      <div class="cat" data-cat>
+        <button aria-haspopup="true" aria-expanded="false">Play <span class="chev">&#9662;</span></button>
+        <div class="menu" role="menu">
+          <a role="menuitem" href="#play"><b>How to play</b><span>Solve from your Agentic Wallet</span></a>
+          <a role="menuitem" href="#puzzles"><b>Today's puzzles</b><span>The live board</span></a>
+        </div>
+      </div>
+      <div class="cat" data-cat>
+        <button aria-haspopup="true" aria-expanded="false">Ladder <span class="chev">&#9662;</span></button>
+        <div class="menu" role="menu">
+          <a role="menuitem" href="#ladder"><b>Standings</b><span>Streaks bound to Agent IDs</span></a>
+        </div>
+      </div>
+      <div class="cat" data-cat>
+        <button aria-haspopup="true" aria-expanded="false">Trust <span class="chev">&#9662;</span></button>
+        <div class="menu" role="menu">
+          <a role="menuitem" href="#trust"><b>Why it is smurf proof</b><span>One human, one rating</span></a>
+          <a role="menuitem" href="#trust"><b>What the contract refuses</b><span>The safety rules</span></a>
+        </div>
+      </div>
+      <div class="cat" data-cat>
+        <button aria-haspopup="true" aria-expanded="false">Build <span class="chev">&#9662;</span></button>
+        <div class="menu" role="menu">
+          <a role="menuitem" href="#build"><b>Contracts</b><span>Verifier and ladder on BNB Chain</span></a>
+          <a role="menuitem" href="#build"><b>Encoding</b><span>How a board becomes bytes</span></a>
+        </div>
+      </div>
+    </nav>
+    <div class="spacer"></div>
+    <button class="iconbtn hamburger" id="hamburger" aria-label="Menu" aria-expanded="false">&#9776;</button>
+    <button class="iconbtn" id="themeToggle" aria-label="Toggle theme" aria-pressed="false"><span id="themeIcon">&#9789;</span><span id="themeLabel">Dark</span></button>
+  </div>
+  <div class="mobile-menu wrap" id="mobileMenu" aria-label="Menu">
+    <a href="#play">How to play</a>
+    <a href="#puzzles">Today's puzzles</a>
+    <a href="#ladder">Ladder</a>
+    <a href="#trust">Why it is smurf proof</a>
+    <a href="#build">Build</a>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div class="hero-grid">
+      <div>
+        <span class="kicker">&#9822; BNB Chain &middot; Agent ID</span>
+        <h1>One human. <span class="acc">One rating.</span> Play chess with your Agent ID.</h1>
+        <p class="lead">Agent Gambit is a chess puzzle ladder on BNB Chain. Every player is one verified human through a non transferable Agent ID, so nobody can farm the ladder with alt accounts. Your Agentic Wallet makes the move.</p>
+        <div class="cta">
+          <a class="btn primary" href="#play">Play today's puzzle</a>
+          <a class="btn ghost" href="#trust">Why it is smurf proof</a>
+        </div>
+        <div class="banner" id="liveBanner" hidden></div>
+      </div>
+      <div class="boardcard">
+        <div class="top"><div><strong id="puzzleName">Featured puzzle</strong></div><div class="who" id="puzzleWho"></div></div>
+        <div class="board" id="board" role="img" aria-label="Chess position"></div>
+        <div class="puzzlebar" id="puzzlebar" role="tablist" aria-label="Puzzles"></div>
+      </div>
+    </div>
+  </div>
+
+  <section id="play">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Play</span>
+        <h2>Find the mate, your wallet plays it</h2>
+        <p>You need an Agent ID, claimed in the Binance app under Wallet then Agent ID. Then your Agentic Wallet sends one move to the ladder. The move is checked on BNB Chain itself, no server decides.</p>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <div class="step"><span class="i">1</span><div><b class="b">Pick a puzzle</b><p>Each one is a mate in one. The board tells you whose move it is.</p></div></div>
+          <div class="step"><span class="i">2</span><div><b class="b">Turn on Developer Mode</b><p>Binance app, Agentic Wallet, Settings, Developer Mode. It lasts seven days and lets your wallet call a contract.</p></div></div>
+          <div class="step"><span class="i">3</span><div><b class="b">Send the move</b><p>Your wallet calls <code>solve</code> with the from square, the to square and a promotion piece. A correct mate lifts your streak, bound to your Agent ID.</p></div></div>
+        </div>
+        <div class="card">
+          <p class="muted" style="margin-bottom:8px">Solve puzzle 1 (a1 to a8) from the Agentic Wallet CLI:</p>
+          <pre id="cliBox">baw contract-call preview \
+  --binanceChainId 56 \
+  --from &lt;your Agentic Wallet&gt; \
+  --to &lt;ladder address&gt; \
+  --inputData &lt;solve(1, 0, 56, 0) calldata&gt; \
+  --json
+
+baw contract-call execute --requestId &lt;id from preview&gt; --json</pre>
+          <p class="muted" style="margin-top:10px">Squares are 0 to 63, a1 is 0 and h8 is 63. Promotion piece is 0 unless a pawn reaches the last rank.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="puzzles">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Today's puzzles</span>
+        <h2>The live board</h2>
+        <p>Tap a puzzle to load its position above. Solver counts come from BNB Chain once the ladder is live.</p>
+      </div>
+      <div class="grid3" id="puzzleGrid"></div>
+    </div>
+  </section>
+
+  <section id="ladder">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Ladder</span>
+        <h2>Standings</h2>
+        <p>One row per human. A streak is consecutive puzzles solved, and it lives on the Agent ID, so it cannot be bought or moved.</p>
+      </div>
+      <table class="cards" id="ladderTable">
+        <thead><tr><th>Player</th><th class="num">Solved</th><th class="num">Streak</th><th class="num">Best</th></tr></thead>
+        <tbody id="ladderBody"><tr><td colspan="4" class="muted" id="ladderNote">Loading standings</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="trust">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Trust</span>
+        <h2>Why the ladder stays honest</h2>
+        <p>Online chess ladders get farmed: a strong player opens new accounts to beat weaker ones, and ratings get bought or traded. Agent ID is one non transferable token per verified human, so a rating bound to it is one per person.</p>
+      </div>
+      <div class="grid3">
+        <div class="card"><div class="n">1</div><h3>One rating per human</h3><p>The ladder keys your record to your Agent ID. One person cannot hold two.</p></div>
+        <div class="card"><div class="n">100%</div><h3>Checked on chain</h3><p>The mate is verified by the contract itself, move by move. No server decides who solved it.</p></div>
+        <div class="card"><div class="n">0</div><h3>Funds at stake</h3><p>No wagering and no deposits. You pay only gas to make a move, a fraction of a cent.</p></div>
+      </div>
+      <details style="margin-top:16px">
+        <summary>What the contract refuses</summary>
+        <div style="padding:0 0 14px">
+          <p style="margin:6px 0">A move from a wallet with no Agent ID reverts. An illegal move or a move that is not mate reverts. The same human cannot claim a puzzle twice. The owner can add a puzzle or point at a new verifier, and can never touch a player's record.</p>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section id="build">
+    <div class="wrap">
+      <div class="sec-head">
+        <span class="eyebrow">Build</span>
+        <h2>For developers</h2>
+        <p>Clean room Solidity, no engine reuse, no external dependency. The verifier checks a move is legal then that the opponent is mated, tested against python-chess on every legal move of every curated position.</p>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h3>Contracts</h3>
+          <table>
+            <tbody>
+              <tr><td>Agent ID</td><td class="muted" id="addrAgent">0x60b9&#8230;022f</td></tr>
+              <tr><td>Verifier</td><td class="muted" id="addrVerifier">deploying</td></tr>
+              <tr><td>Ladder</td><td class="muted" id="addrLadder">deploying</td></tr>
+              <tr><td>Chain</td><td class="muted">BNB Chain (56)</td></tr>
+            </tbody>
+          </table>
+          <p class="muted" style="margin-top:10px">Source is verified and open sourced on BscScan. License Apache 2.0.</p>
+        </div>
+        <div class="card">
+          <h3>Board encoding</h3>
+          <p style="margin-bottom:8px">64 squares in two 32 byte words, one byte per square. a1 is square 0, h8 is 63.</p>
+          <pre>0 empty
+white  P1 N2 B3 R4 Q5 K6
+black  = white + 8  (p9 .. k14)</pre>
+          <p class="muted" style="margin-top:10px">A solve passes a from square, a to square and a promotion code. The chain stores only the position, never the solution.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap row">
+    <div>Agent Gambit &middot; a chess ladder for Agent ID holders on BNB Chain.</div>
+    <div>Built for the Agent ID Hackathon. AI assisted, owner zkasuran.</div>
+  </div>
+</footer>
+
+<script src="config.js"></script>
+<script src="puzzles.snapshot.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

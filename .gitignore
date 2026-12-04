@@ -1,0 +1,9 @@
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+.venv/
+node_modules/
+*.log
+deployed.json
+.hq/
+SUBMIT.md

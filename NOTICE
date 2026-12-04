@@ -1,0 +1,9 @@
+Agent Gambit
+Copyright 2026 zkasuran
+
+This product includes software developed by zkasuran.
+Licensed under the Apache License, Version 2.0.
+
+The chess engine is clean-room original work. It reuses no third-party chess
+implementation. Test vectors are generated with python-chess (GPL/LGPL) as an
+external oracle at build time only; no python-chess code is distributed here.
