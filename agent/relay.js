@@ -35,6 +35,8 @@ const HEX = /^0x[0-9a-fA-F]*$/;
 const MAX_SUBS_PER_CHANNEL = 200; // live viewers of one game or the lobby
 const MAX_SUBS_PER_IP = 32;
 const MAX_LOG = 3000; // messages kept per game: a game at the ply cap needs about 2,500
+const CHAT_PER_SIDE = 200; // chat lines per player per game
+const CHAT_GAP_MS = 1000; // at most one chat line per player per second
 
 function json(res, status, body, extra = {}) {
   res.writeHead(status, { "content-type": "application/json", "access-control-allow-origin": "*", ...extra });
@@ -229,8 +231,16 @@ export function createRelay(opts) {
       } else if (m.type === "move") {
         if (!s.started) throw bad("both setup signatures are needed first");
         const msg = { type: "move", gameId, ply: Number(m.ply), move: Number(m.move), clock: Number(m.clock), head: m.head, sig: m.sig };
+        const mover = s.turn;
         s.receiveMove(msg);
         clean = { ...msg, sig: P.lowS(m.sig) };
+        // an offer may ride on the move, signed for the position after it, so it arrives with the move
+        if (m.offer) {
+          const what = ["draw", "abort"].includes(m.offer.what) ? m.offer.what : null;
+          const offer = { what, side: mover, ply: s.plies.length, sig: String(m.offer.sig || "") };
+          if (!what || !s.offerIsGenuine(offer)) throw bad("the offer on this move is not signed for the position after it");
+          clean.offer = { what, sig: offer.sig };
+        }
       } else if (m.type === "result") {
         const msg = { type: "result", gameId, plies: Number(m.plies), head: m.head, result: Number(m.result), reason: Number(m.reason), sig: m.sig };
         let side = null;
@@ -252,6 +262,15 @@ export function createRelay(opts) {
         const offer = { type: "offer", gameId, what, side: Number(m.side), ply: Number(m.ply), sig: String(m.sig || "") };
         if (!s.offerIsGenuine(offer)) throw bad("an offer must be signed by that player's session key for the current ply");
         clean = offer;
+      } else if (m.type === "chat") {
+        const line = { type: "chat", gameId, side: Number(m.side), seq: Number(m.seq), text: String(m.text ?? ""), sig: String(m.sig || "") };
+        if (!s.chatIsGenuine(line)) throw bad("a chat line must be clean text signed by that player's session key");
+        const c = (room.chat = room.chat || [{ seq: 0, at: 0, n: 0 }, { seq: 0, at: 0, n: 0 }])[line.side];
+        if (line.seq <= c.seq) throw bad("chat line out of order");
+        if (c.n >= CHAT_PER_SIDE) throw bad("chat limit reached for this game", 429);
+        if (Date.now() - c.at < CHAT_GAP_MS) throw bad("one chat line per second", 429);
+        Object.assign(c, { seq: line.seq, at: Date.now(), n: c.n + 1 });
+        clean = line;
       } else if (m.type === "chain") {
         if (!HEX.test(m.tx || "") || m.tx.length !== 66) throw bad("tx must be a transaction hash");
         clean = { type: "chain", what: String(m.what || "").replace(/[^a-z]/g, "").slice(0, 16), tx: m.tx };

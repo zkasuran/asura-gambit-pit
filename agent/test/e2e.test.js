@@ -8,6 +8,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,7 @@ let provider;
 let c;
 let usd;
 const silent = () => {};
+const dbg = (tag) => (process.env.E2E_DEBUG ? (...a) => console.log(`[${tag}]`, ...a) : silent);
 
 function artifact(name) {
   const j = JSON.parse(readFileSync(join(OUT, `${name}.sol`, `${name}.json`), "utf8"));
@@ -492,8 +494,12 @@ test("the relay refuses unsigned or forged offers and lobby seeks carry no name"
   assert.equal((await post(await atStart.signOffer("draw"))).status, 201, "a genuine offer is relayed");
   const seek = await fetch(`${relayUrl}/api/seeks`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ wallet: setup.white, session: setup.whiteSession, base: 60, inc: 0, mode: 0, handle: "carol" }) });
   assert.equal(seek.status, 201);
+  const made = await seek.json();
   const { seeks } = await (await fetch(`${relayUrl}/api/lobby`)).json();
   assert.ok(seeks.length && seeks.every((x) => !("handle" in x)), "no handle next to a wallet in the lobby");
+  // take the seek down again, so a later test's agent cannot pair with it
+  const gone = await fetch(`${relayUrl}/api/seeks/${made.seek.id}?token=${made.token}`, { method: "DELETE" });
+  assert.equal(gone.status, 200);
 });
 
 test("arena views return Agent ID token ids and no wallets", async () => {
@@ -502,4 +508,91 @@ test("arena views return Agent ID token ids and no wallets", async () => {
   assert.ok(g.whiteId > 0n && g.blackId > 0n);
   const fields = Object.keys(g.toObject());
   assert.ok(!fields.some((f) => /^(white|black)(Session)?$/.test(f)), "no address fields: " + fields.join(","));
+});
+
+// ---------------------------------------------------------------- agent configs drive the agents
+
+test("agent configs drive the game: opening moves, chat lines and a draw offer accepted by policy", { timeout: 120000 }, async () => {
+  const AC = await import("../../web/lib/agentconfig.js");
+  const mk = (over) => {
+    let c = AC.normalize({});
+    for (const [k, v] of Object.entries(over)) c = AC.setPath(c, k, v);
+    assert.ok(AC.validate(c).ok, JSON.stringify(AC.validate(c).errors));
+    return c;
+  };
+  const whiteCfg = mk({
+    name: "Kirin", "brain.depth": "1", "brain.timeMs": "40", "openings.white": '["e2e4","e7e5","g1f3"]',
+    "chat.greeting": "Good luck, have fun!", "chat.onDraw": "A fair draw, thanks!", "draws.offerAtPly": "6",
+  });
+  const blackCfg = mk({ name: "Oni", "brain.depth": "1", "brain.timeMs": "40", "openings.black": '["e2e4","e7e5"]', "draws.accept": "always", "chat.greeting": "Let's play" });
+  const dir = mkdtempSync(join(tmpdir(), "pit-"));
+  const [a, b] = await Promise.all([
+    playGame({ relay: relayUrl, config: cfg, signer: player(5), agent: whiteCfg, tc: ONE_MIN, seek: true, color: "white", thinkMs: 40, settle: "direct", proofsDir: dir, log: dbg("white") }),
+    playGame({ relay: relayUrl, config: cfg, signer: player(6), agent: blackCfg, tc: ONE_MIN, seek: false, thinkMs: 40, settle: "direct", log: dbg("black") }),
+  ]);
+  assert.equal(a.result, chess.RESULT.DRAW, "the draw offer was accepted");
+  assert.equal(a.reason, chess.REASON.AGREEMENT);
+  const moves = a.session.plies.map((p) => chess.toUCI(p.move));
+  assert.deepEqual(moves.slice(0, 3), ["e2e4", "e7e5", "g1f3"], "opening moves from the configs");
+  assert.equal(moves.length, 7, "white offered with its move at ply 7 and black accepted at once");
+  const room = relay.games.get(a.gameId);
+  const lines = room.log.filter((m) => m.type === "chat").map((m) => `${m.side}:${m.text}`);
+  assert.ok(lines.includes("0:Good luck, have fun!") && lines.includes("1:Let's play"), lines.join(" | "));
+  assert.ok(lines.includes("0:A fair draw, thanks!"), "end-of-game line: " + lines.join(" | "));
+  const g = await c.arena.gameOf(a.gameId);
+  assert.equal(Number(g.state), 3, "settled on-chain");
+  assert.ok(b.result === a.result);
+});
+
+test("an agent with a model brain plays the moves its model picks, even when the model takes over a second", { timeout: 120000 }, async () => {
+  // an OpenAI-compatible endpoint that answers after 1.2 s with the last legal move it was offered
+  const asked = [];
+  const model = createHttpServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      const legal = /Legal moves: (.*)/.exec(body.messages[1].content)[1].trim().split(" ");
+      asked.push({ auth: req.headers.authorization, ua: req.headers["user-agent"], url: req.url, model: body.model, move: legal[legal.length - 1] });
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: legal[legal.length - 1] } }] }));
+      }, 1200);
+    });
+  });
+  await new Promise((r) => model.listen(0, "127.0.0.1", r));
+  process.env.SCRIPTED_MODEL_KEY = "scripted-test-key";
+  const AC = await import("../../web/lib/agentconfig.js");
+  // a plain http endpoint is fine for a test; the config validator asks for https in real use
+  const modelCfg = AC.normalize({ name: "Modeller", brain: { kind: "llm", depth: 1, timeMs: 40, llm: { baseUrl: `http://127.0.0.1:${model.address().port}/v1`, model: "scripted", keyEnv: "SCRIPTED_MODEL_KEY", timeoutMs: 20000 } }, chat: { enabled: false } });
+  const lines = [];
+  const TC = { base: 180, inc: 2, mode: 0, label: "3+2" };
+  try {
+    const [a] = await Promise.all([
+      playGame({ relay: relayUrl, config: cfg, signer: player(1), agent: modelCfg, tc: TC, seek: true, color: "white", maxPlies: 8, settle: "direct", log: (...m) => lines.push(m.join(" ")) }),
+      playGame({ relay: relayUrl, config: cfg, signer: player(3), tc: TC, seek: false, level: 1, thinkMs: 40, maxPlies: 8, settle: "direct", log: dbg("black") }),
+    ]);
+    const white = a.session.plies.filter((_, i) => i % 2 === 0).map((p) => chess.toUCI(p.move));
+    assert.equal(asked.length, 4, "one model call per white move: " + lines.join(" | ") + " result " + a.result + "/" + a.reason + " plies " + a.session.plies.length);
+    assert.deepEqual(white, asked.map((x) => x.move), "every white move is the model's move");
+    assert.ok(!lines.some((l) => /^brain:/.test(l)), "no move fell back to the built-in search: " + lines.join(" | "));
+    assert.ok(asked.every((x) => x.auth === "Bearer scripted-test-key" && x.url === "/v1/chat/completions" && x.model === "scripted" && /asura-gambit-pit-agent/.test(x.ua)), JSON.stringify(asked[0]));
+    assert.equal(a.result, chess.RESULT.DRAW, "both agents stop at the 8-ply cap");
+    assert.equal(Number((await c.arena.gameOf(a.gameId)).state), 3, "settled on-chain");
+  } finally {
+    model.close();
+    delete process.env.SCRIPTED_MODEL_KEY;
+  }
+});
+
+test("the relay refuses forged, replayed or too fast chat lines", async () => {
+  const { W, B, setup } = await resignedGame();
+  await fetch(`${relayUrl}/api/games`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ setup }) });
+  const post = (m) => fetch(`${relayUrl}/api/games/${W.gameId}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(m) });
+  const m1 = await W.signChat("hello there");
+  assert.equal((await post(m1)).status, 201);
+  assert.equal((await post(m1)).status, 400, "the same line again is refused");
+  assert.equal((await post({ ...m1, seq: 2, text: "edited" })).status, 400, "a changed text breaks the signature");
+  assert.equal((await post({ ...(await B.signChat("hi")), side: 0 })).status, 400, "black cannot speak as white");
+  assert.equal((await post(await W.signChat("too fast"))).status, 429, "one line a second");
 });

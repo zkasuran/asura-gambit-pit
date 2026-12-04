@@ -32,6 +32,7 @@ export class GameSession {
     this.heads = [this.gameId];
     this.headSigs = {}; // ply -> signature by that ply's mover
     this.foreignHeads = []; // every signed head received, kept as contest evidence
+    this.chatSeq = 0; // our last chat line number
     this.result = null; // { result, reason, sigs: { white, black } }
     this.turnStartedAt = null; // local ms when the side to move started thinking
     this.lagToleranceMs = o.lagToleranceMs ?? 3000;
@@ -162,6 +163,26 @@ export class GameSession {
   /// Keep any signed head the opponent sends (even a conflicting one) as contest evidence.
   rememberHead(ply, head, sig) {
     this.foreignHeads.push({ ply: Number(ply), head, sig });
+  }
+
+  /// A chat line signed by this side's session key. Chat is not part of the proof.
+  async signChat(text) {
+    if (this.me === null || !this.sessionKey) throw new ProtocolError("Spectator");
+    const clean = P.cleanChat(text);
+    if (!clean) throw new ProtocolError("EmptyChat");
+    const seq = ++this.chatSeq;
+    const sig = await P.signDigest(this.sessionKey.priv, P.chatDigest(this.gameId, this.me, seq, clean));
+    return { type: "chat", gameId: this.gameId, side: this.me, seq, text: clean, sig };
+  }
+
+  /// True when a chat line is clean and signed by that side's session key or wallet.
+  chatIsGenuine(msg) {
+    const side = Number(msg && msg.side);
+    const seq = Number(msg && msg.seq);
+    if ((side !== WHITE && side !== BLACK) || !Number.isInteger(seq) || seq < 1 || !msg.sig) return false;
+    if (typeof msg.text !== "string" || !msg.text || P.cleanChat(msg.text) !== msg.text) return false;
+    const signer = P.recoverAddress(P.chatDigest(this.gameId, side, seq, msg.text), msg.sig);
+    return P.sameAddress(signer, this.sessionOf(side)) || P.sameAddress(signer, this.walletOf(side));
   }
 
   /// A signed offer (draw, abort, rematch, decline) at the current ply.
@@ -297,7 +318,7 @@ export class GameSession {
   }
 
   toJSON() {
-    return { ...this.proof(), me: this.me, sessionKey: this.sessionKey, turnStartedAt: this.turnStartedAt };
+    return { ...this.proof(), me: this.me, sessionKey: this.sessionKey, turnStartedAt: this.turnStartedAt, chatSeq: this.chatSeq };
   }
 
   static fromJSON(j) {
@@ -314,6 +335,7 @@ export class GameSession {
     g.foreignHeads = j.foreignHeads || [];
     g.result = j.result || null;
     g.turnStartedAt = j.turnStartedAt ?? null;
+    g.chatSeq = Number(j.chatSeq) || 0;
     return g;
   }
 }

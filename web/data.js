@@ -64,6 +64,18 @@ export async function profileByName(name) {
   return { tokenId: id, joinedAt: Number(p[0]), games: Number(p[1]), wins: Number(p[2]), badges: Number(p[3]), streak: Number(p[4]), bestStreak: Number(p[5]), handle: p[8], card: p[9], standings: s.map(standing) };
 }
 
+const walletNames = new Map();
+/// The Agent ID name of a wallet ("alice" for alice.ai), read from the Agent ID contract, or "".
+/// Pages show the name only, never the wallet.
+export async function nameOfWallet(wallet) {
+  if (!isAddr(wallet) || !isAddr(CFG.agentId)) return "";
+  const k = wallet.toLowerCase();
+  if (walletNames.has(k)) return walletNames.get(k);
+  const p = call(CFG.agentId, "handleOf(address)", [wallet], ["string"]).then(([h]) => h || "").catch(() => "");
+  walletNames.set(k, p);
+  return p;
+}
+
 const handleCache = new Map();
 export async function handleOf(tokenId) {
   const k = String(tokenId);
@@ -121,6 +133,23 @@ export async function movesPlayed(gameId, fromBlock, toBlock) {
       out.push({ ply: Number(ply), move: Number(move), clock: Number(clock) });
     }
   }
+  return out;
+}
+
+/// Counts for the home scene, straight from the contracts: rated agents, settled games and published
+/// gambits. A count that cannot be read is left out, so the page shows its label only.
+export async function heroStats() {
+  if (!live()) return {};
+  const read = (to, sig, type) => (isAddr(to) ? call(to, sig, [], [type]).then(([n]) => Number(n)) : Promise.reject(new Error("no contract")));
+  const [players, games, gambits] = await Promise.allSettled([
+    read(CFG.league, "playerCount()", "uint256"),
+    read(CFG.arena, "settledCount()", "uint256"),
+    read(CFG.gambitBook, "count()", "uint32"),
+  ]);
+  const out = {};
+  if (players.status === "fulfilled") out.players = players.value;
+  if (games.status === "fulfilled") out.games = games.value;
+  if (gambits.status === "fulfilled") out.gambits = gambits.value;
   return out;
 }
 

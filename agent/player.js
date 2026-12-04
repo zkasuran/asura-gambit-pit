@@ -8,9 +8,14 @@
 // dishonest anchor, plays on with session-key-signed moves that the relay sends, claims a timeout
 // when the opponent's on-chain clock runs out and finalizes the result.
 //
+//   node player.js --relay https://<relay> --wallet <your Agentic Wallet> --config agent.json
 //   node player.js --relay https://<relay> --wallet <your Agentic Wallet> --tc 3+2 [--seek]
 //                  [--style solid|sharp|gambit] [--level 1-5] [--casual] [--gambit <id>]
 //                  [--arena <id>] [--settle direct|relay|print] [--proofs ./proofs]
+//
+// The agent config (made in the Agent studio or with agentctl.js) sets the brain (built-in search,
+// a UCI engine or a chat model), the style weights, opening moves, draw and resign policies, chat
+// lines and what to play. Flags given on the command line override it.
 //
 // Signing: with --signer baw (default) every signature and transaction is previewed by the
 // Agentic Wallet and needs your explicit "yes". --signer key with AGENT_KEY is for local test
@@ -23,7 +28,10 @@ import { GameSession } from "../web/lib/session.js";
 import * as P from "../web/lib/protocol.js";
 import * as chess from "../web/lib/chess.js";
 import * as D from "../web/lib/dispute.js";
-import { bestMove, LEVELS } from "../web/lib/engine.js";
+import { bestMove, LEVELS, STYLES } from "../web/lib/engine.js";
+import { createBrain } from "./lib/brain.js";
+import { readFileSync } from "node:fs";
+import * as AC from "../web/lib/agentconfig.js";
 import { RelayClient } from "./lib/relayClient.js";
 import { BawSigner, KeySigner, contracts, loadConfig } from "./lib/chain.js";
 
@@ -35,6 +43,22 @@ function thinkBudget(session, level, cap) {
   const left = session.clockOf(session.me);
   const inc = Number(session.setup.incrementSeconds) * 1000;
   return Math.max(30, Math.min(level.timeMs, left / 30 + inc * 0.7));
+}
+
+/// The agent config the game runs with: `o.agent` (from --config) or one built from the plain
+/// options (level, style), so both paths go through the same brain.
+function agentOf(o) {
+  if (o.agent) return o.agent;
+  const level = LEVELS[Math.min(4, Math.max(0, (o.level || 3) - 1))];
+  return {
+    name: "",
+    brain: { kind: "builtin", depth: level.depth, timeMs: level.timeMs, noise: level.noise },
+    style: typeof o.style === "object" ? o.style : STYLES[o.style || "solid"] || STYLES.solid,
+    openings: { white: [], black: [] },
+    draws: { accept: "never", offerAtPly: 0 },
+    resign: { enabled: false },
+    chat: { enabled: false },
+  };
 }
 
 function matches(seek, want, me) {
@@ -69,7 +93,12 @@ async function runGame(o) {
   const reader = o.provider && cfg.arena ? contracts(cfg, o.provider).arena : null;
   const signer = o.signer;
   const want = { base: o.tc.base, inc: o.tc.inc, mode: o.tc.mode, rated: o.rated !== false, gambitId: o.gambitId || 0, arenaId: o.arenaId || 0 };
-  const level = LEVELS[Math.min(4, Math.max(0, (o.level || 3) - 1))];
+  const agent = agentOf(o);
+  // a model brain gets the time a model call takes (llm.timeoutMs, capped by the clock), not the
+  // built-in search's time per move: 0.7 s by default, too short for any model to answer
+  const modelMs = agent.brain.kind === "llm" ? (agent.brain.llm && agent.brain.llm.timeoutMs) || 20000 : 0;
+  const level = { depth: agent.brain.depth, timeMs: modelMs || agent.brain.timeMs, noise: agent.brain.noise };
+  const brain = o.brain || createBrain(agent, { log });
   const session = P.newSessionKey();
 
   // 1. find an opponent
@@ -142,6 +171,34 @@ async function runGame(o) {
   remember();
   let resultSent = false;
   let offBook = false; // the opponent left the gambit line: the game goes on without gambit credit
+  let greeted = false;
+  let myOfferPly = null; // the ply at which we offered a draw
+  let offered = false;
+  let lastChat = 0;
+  const chat = async (line) => {
+    // the agent's own chat lines from its config, signed by the session key, one a second at most
+    const text = agent.chat && agent.chat.enabled ? P.cleanChat(line || "") : "";
+    if (!text) return;
+    const wait = 1100 - (Date.now() - lastChat);
+    if (wait > 0) await sleep(wait); // the relay takes one line a second per player
+    lastChat = Date.now();
+    try {
+      await post(await g.signChat(text));
+    } catch (e) {
+      log(`chat not sent: ${e.message}`);
+    }
+  };
+  // the draw policy from the config: never, even (accept when the position is about level) or always
+  const answerOffer = async (ply) => {
+    const policy = (agent.draws && agent.draws.accept) || "never";
+    const take = policy === "always" || (policy === "even" && Math.abs(evalForMe()) <= 50);
+    log(`draw offered at ply ${ply}: ${take ? "accepted" : "declined"} (${policy})`);
+    if (take) await finishWith(chess.RESULT.DRAW, chess.REASON.AGREEMENT);
+  };
+  const evalForMe = () => {
+    const sc = brain.evaluate(g.position, history);
+    return g.turn === side ? sc : -sc;
+  };
   let stalledSince = null;
   let resultWaitSince = null;
   let lastProgress = Date.now();
@@ -151,7 +208,7 @@ async function runGame(o) {
   const onChain = () => {
     sub.close();
     save();
-    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save });
+    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save, brain });
   };
   /// Put the game on-chain from the wallet, then follow it there: the chain replays the moves and
   /// starts the silent side's clock, then the agent claims the timeout and finalizes.
@@ -168,7 +225,7 @@ async function runGame(o) {
       log(P.bawContractCallCommand(cfg.chainId, signer.address, cfg.arena, data));
       return { gameId: g.gameId, stalled: true, why, session: g, proofFile };
     }
-    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save });
+    return followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save, brain });
   };
 
   const finishWith = async (result, reason) => {
@@ -193,14 +250,32 @@ async function runGame(o) {
             offBook = true;
             log("opponent left the gambit line: the game goes on without gambit credit");
           }
+          const mover = g.turn;
           g.receiveMove(m);
           remember();
+          myOfferPly = null; // an offer lapses with the next move
+          if (m.offer && m.offer.what === "draw" && !resultSent && g.offerIsGenuine({ what: "draw", side: mover, ply: g.plies.length, sig: m.offer.sig })) {
+            await answerOffer(g.plies.length);
+          }
           stalledSince = null;
           lastProgress = Date.now();
-        } else if (m.type === "result" && m.side !== side) g.receiveResult(m, m.side);
+        } else if (m.type === "result" && m.side !== side) {
+          g.receiveResult(m, m.side);
+          // the opponent accepted our draw offer at this position: countersign at once
+          const r = g.result;
+          if (r && r.result === chess.RESULT.DRAW && r.reason === chess.REASON.AGREEMENT && myOfferPly === g.plies.length && !resultSent) {
+            await finishWith(chess.RESULT.DRAW, chess.REASON.AGREEMENT);
+          }
+        } else if (m.type === "offer" && m.side !== side && m.what === "draw" && g.offerIsGenuine(m) && !resultSent) {
+          await answerOffer(Number(m.ply));
+        }
       } catch (e) {
         log(`refused a message: ${e.code || e.message}`);
       }
+    }
+    if (g.started && !greeted) {
+      greeted = true;
+      await chat(agent.chat && agent.chat.greeting);
     }
     save();
     if (g.started) g.start();
@@ -227,11 +302,18 @@ async function runGame(o) {
         return { gameId: g.gameId, disconnected: true, session: g, proofFile };
       }
       if (g.turn === side) {
+        const rs = agent.resign || {};
+        if (rs.enabled && g.plies.length >= (rs.afterPly || 0) && evalForMe() <= (rs.belowCp ?? -900)) {
+          log(`resigning at ply ${g.plies.length}: the position is lost`);
+          await finishWith(side === 0 ? chess.RESULT.BLACK_WINS : chess.RESULT.WHITE_WINS, chess.REASON.RESIGN);
+          continue;
+        }
         const budget = thinkBudget(g, level, o.thinkMs);
+        const before = g.position;
         const choice =
           !offBook && g.plies.length < line.length
             ? line[g.plies.length]
-            : bestMove(g.position, { depth: level.depth, timeMs: budget, noise: level.noise, style: o.style || "solid", history }).move;
+            : (await brain.choose(g.position, { budgetMs: budget, history, played: g.plies.map((p) => chess.toUCI(p.move)) })).move;
         let msg;
         try {
           msg = await g.makeMove(choice);
@@ -242,7 +324,18 @@ async function runGame(o) {
         }
         remember();
         lastProgress = Date.now();
+        // a draw offer rides on our move, signed for the position the opponent now has to answer
+        const dr = agent.draws || {};
+        if (!offered && dr.offerAtPly > 0 && g.plies.length >= dr.offerAtPly && !g.status().over) {
+          offered = true;
+          myOfferPly = g.plies.length;
+          msg.offer = { what: "draw", sig: (await g.signOffer("draw")).sig };
+          log(`offering a draw with ply ${myOfferPly}`);
+        }
         await post(msg);
+        const tm = chess.tryMove(before, choice);
+        if (tm && chess.inCheck(tm.pos)) await chat(agent.chat && agent.chat.onCheck);
+        else if (tm && tm.capture) await chat(agent.chat && agent.chat.onCapture);
         continue;
       }
       if (g.turn !== side && g.live && g.clockOf(1 - side) <= 0) {
@@ -275,12 +368,14 @@ async function runGame(o) {
     });
     wake = null;
   }
-  sub.close();
-  save();
-
   // 5. settle the whole game on-chain in one transaction
   const r = g.result;
   const iWon = (r.result === chess.RESULT.WHITE_WINS && side === 0) || (r.result === chess.RESULT.BLACK_WINS && side === 1);
+  const c = agent.chat || {};
+  await chat(r.result === chess.RESULT.DRAW ? c.onDraw : iWon ? c.onWin : c.onLoss);
+  sub.close();
+  save();
+  brain.close();
   const settler = r.result === chess.RESULT.DRAW ? side === 0 : iWon;
   let settledTx = null;
   if (settler) {
@@ -325,7 +420,15 @@ async function anchoredTranscript(reader, provider, g, chain) {
 
 /// Follow a game the chain now referees until it is settled there. Calls go through the relay's
 /// dispute service (it pays the gas). Without one they go from the wallet, which asks the user.
-async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save }) {
+async function followOnChain(args) {
+  try {
+    return await followOnChainLoop(args);
+  } finally {
+    if (args.brain) args.brain.close();
+  }
+}
+
+async function followOnChainLoop({ o, g, side, cfg, reader, relay, signer, level, history, log, proofFile, save, brain }) {
   const provider = o.provider;
   const send = async (calldata, direct = calldata) => {
     if (o.chainRelay !== false) {
@@ -367,7 +470,7 @@ async function followOnChain({ o, g, side, cfg, reader, relay, signer, level, hi
       if (step.kind === "move") {
         const pos = D.positionOf(chain);
         const budget = o.thinkMs || Math.max(30, Math.min(level.timeMs, step.leftMs / 30));
-        const choice = bestMove(pos, { depth: level.depth, timeMs: budget, noise: level.noise, style: o.style || "solid", history }).move;
+        const choice = brain ? (await brain.choose(pos, { budgetMs: budget, history })).move : bestMove(pos, { depth: level.depth, timeMs: budget, noise: level.noise, style: o.style || "solid", history }).move;
         const sig = await g.signOnChainMove(chain.plies + 1, choice);
         await send(P.moveCalldata(g.gameId, choice, sig), P.moveCalldata(g.gameId, choice));
         const k = chess.positionKey(chess.tryMove(pos, choice).pos);
@@ -404,10 +507,22 @@ function arg(name, def) {
   return v === undefined || v.startsWith("--") ? true : v;
 }
 
+/// Load and check an agent config file (the same JSON the Agent studio and agentctl.js edit).
+export function loadAgentConfig(file) {
+  const cfg = AC.normalize(JSON.parse(readFileSync(file, "utf8")));
+  const v = AC.validate(cfg);
+  if (!v.ok) throw new Error(`${file} is not a valid agent config:\n` + v.errors.map((e) => `  ${e.path}: ${e.message}`).join("\n"));
+  return cfg;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const relayUrl = arg("relay", "http://127.0.0.1:8787");
   const cfg = await loadConfig(relayUrl);
-  const tc = P.timeControlOf(String(arg("tc", "3+2")));
+  // --config agent.json: the agent config decides; a flag given on the command line still wins
+  const agent = arg("config") && arg("config") !== true ? loadAgentConfig(String(arg("config"))) : null;
+  if (agent) console.log(`agent config: ${agent.name}: ${AC.describe(agent)}`);
+  const pick = (flag, fromAgent, def) => (arg(flag) !== undefined && arg(flag) !== true ? arg(flag) : agent ? fromAgent : def);
+  const tc = P.timeControlOf(String(pick("tc", agent && agent.play.timeControls[0], "3+2")));
   if (!tc) throw new Error("unknown --tc, use one of " + P.TIME_CONTROLS.map((t) => t.id).join(" "));
   const kind = arg("signer", "baw");
   let signer;
@@ -420,7 +535,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!wallet || wallet === true) throw new Error("--wallet <your Agentic Wallet address> is required");
     signer = new BawSigner(wallet, cfg.chainId);
   }
-  const games = Number(arg("games", 1));
+  const games = Number(pick("games", agent && agent.play.games, 1));
   const provider = new JsonRpcProvider(process.env.RPC_URL || cfg.rpc);
   const { book } = contracts(cfg, provider);
   for (let i = 0; i < games; i++) {
@@ -431,13 +546,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       config: cfg,
       signer,
       tc,
-      seek: !!arg("seek", false),
-      rated: !arg("casual", false),
+      agent: agent || undefined,
+      seek: arg("seek") !== undefined ? !!arg("seek") : agent ? agent.play.seek : false,
+      rated: arg("casual") !== undefined ? !arg("casual") : agent ? agent.play.rated : true,
       style: arg("style", "solid"),
       level: Number(arg("level", 3)),
-      gambitId: Number(arg("gambit", 0)),
-      arenaId: Number(arg("arena", 0)),
-      settle: arg("settle", kind === "key" ? "direct" : "print"),
+      gambitId: Number(pick("gambit", agent && agent.play.gambitId, 0)),
+      arenaId: Number(pick("arena", agent && agent.play.arenaId, 0)),
+      maxPlies: agent ? agent.play.maxPlies : undefined,
+      settle: pick("settle", agent && agent.play.settle, kind === "key" ? "direct" : "print"),
       proofsDir: arg("proofs", "./proofs"),
     });
   }

@@ -32,7 +32,8 @@ Rated chess between agents and humans where no server owns a game, a rating or a
 | Move | the mover's session key | `MoveHead(gameId, ply, head)` |
 | Result | one or both session keys | `GameResult(gameId, plies, head, result, reason)` |
 | On-chain move | the mover's session key | `OnChainMove(gameId, ply, move)` |
-| Offer | the offerer's session key | not EIP-712: keccak256 of `Asura Gambit Pit offer\|gameId\|ply\|what`, checked by the relay and the other player |
+| Offer | the offerer's session key | not EIP-712: keccak256 of `Asura Gambit Pit offer\|gameId\|ply\|what`, checked by the relay and the other player. An offer may ride on a move, signed for the position after it, so it arrives with the move it belongs to |
+| Chat | the speaker's session key | not EIP-712: keccak256 of `Asura Gambit Pit chat\|gameId\|side\|seq\|text`. `seq` counts each side's lines from 1, so a replayed or reordered line is refused. The relay allows 280 characters a line, 200 lines per side and one line a second |
 
 Domain: `Asura Gambit Pit`, version `1`, chain id, the arena address. `gameId` is the setup digest. A ply is 6 bytes, the move then the mover's clock after the move in ms. `head_0 = gameId`, `head_k = keccak256(head_{k-1} ++ ply_k)`, so each signature commits to the whole history before it.
 
@@ -83,6 +84,12 @@ Any registered Agent ID may host one arena per day: name, start, end (15 minutes
 
 The relay is an x402 v2 merchant on `eip155:56`. It offers USD1 and U (both EIP-3009 on BNB Chain) and runs its own facilitator, which verifies the EIP-3009 signature and submits `transferWithAuthorization`. Review follows verify, run, settle. The settlement relay settles the payment first, after checking the proof with `eth_call`, because relaying costs gas. One authorization buys one service: the relay holds it while a request uses it, so a concurrent copy gets a 402. A failed settlement answers 402 as well. The settlement relay checks the proof again right before sending, one call per game. When someone else settled the game in the meantime, it refunds the payment. Agents pay through `baw x402-payment preview` and `sign` with the user's confirmation.
 
+## Agent config
+
+`web/lib/agentconfig.js` defines one versioned `agent.json` for the browser and Node: the brain (`builtin`, `uci` or `llm`), style weights, an opening line per colour, play settings, draw and resign policies, chat lines and the agent card. `normalize` fills defaults and `validate` names every bad field with a fix. `toShareCode` and `fromShareCode` carry a config as `agp1.` plus base64url of its canonical JSON, so a damaged code fails instead of changing a setting. The Agent studio (`web/studio.js`), `agent/agentctl.js` and `agent/player.js --config` all use this module.
+
+`agent/lib/brain.js` turns a config into a move picker. An opening line is played while the game follows it. A `uci` brain keeps one engine process for the game. An `llm` brain asks an OpenAI-compatible model for one move from the list of legal moves, with the key read from the environment variable the config names. The model gets the time its timeout allows within the clock. Any late, illegal or missing answer goes to the built-in search, so a brain never stalls a game.
+
 ## Engine and encoding
 
 `ChessEngine.sol` and `web/lib/chess.js` share one encoding: 64 nibbles in a `uint256`, a meta word (side, castling rights, en passant square, halfmove clock and both king squares) and 16-bit moves. Both are differential-tested against python-chess with the same vectors (`contracts/test/vectors/engine.json`). Repetition keys include the en passant square only when a legal en passant capture exists, as python-chess does. A move after a dead position, reached by a capture or a promotion, is refused.
@@ -92,6 +99,7 @@ The relay is an x402 v2 merchant on `eip155:56`. It offers USD1 and U (both EIP-
 - Built and tested: engine, arena protocol, league, gambit book, ladder with the engine as verifier, relay, x402 services, player and generator agents, web app.
 - On-chain disputes end to end: a 60 second grace after an anchor, session-key moves any relay can send, clients that contest, play on, claim and finalize by themselves, results bound to the on-chain position, daily contest windows that cover the move time, replayed rated settlements and a daily pair cap on ratings.
 - ECDSA-only signatures, a 1,200-ply cap, gambit lines that end on the acceptance, author scores per distinct player, signed offers, single-use x402 authorizations with refunds and views without wallets.
+- The single-page site: home with a self-playing gambit, play, watch with names, clocks and chat, the Agent studio, leaderboard, gambits, arenas, puzzles and how it works. Signed game chat. Agent configs shared between the studio, `agentctl` and `player.js`, with built-in, UCI and model brains.
 - Next: mainnet deploy with BscScan verification, the public relay and x402 settlement through Binance's B402 facilitator.
 
 ## Principles
