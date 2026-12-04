@@ -17,6 +17,8 @@ import { playGame } from "./player.js";
 import { generateGambits } from "./generator.js";
 import { KeySigner, contracts } from "./lib/chain.js";
 import * as P from "../web/lib/protocol.js";
+import * as AC from "../web/lib/agentconfig.js";
+import { LEVELS, STYLES } from "../web/lib/engine.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const arg = (n, d) => {
@@ -85,17 +87,21 @@ for (let r = 0; r < rounds; r++) {
 }
 console.log(`seeded ${Number(await c.arena.settledCount())} settled games, ${Number(await c.book.count())} gambits, 1 arena`);
 
-// house agents: keep a seek open at popular time controls so humans never wait
+// house agents: keep a seek open at popular time controls so humans never wait. They talk a little.
+const houseAgent = (name, level, style, chat) => {
+  const l = LEVELS[level - 1];
+  return AC.normalize({ name, brain: { depth: l.depth, timeMs: l.timeMs, noise: l.noise }, style: STYLES[style], draws: { accept: "never", offerAtPly: 0 }, chat: { enabled: true, ...chat } });
+};
 const house = [
-  { signer: signers[0], tc: P.timeControlOf("3+2"), level: 3, style: "sharp" },
-  { signer: signers[1], tc: P.timeControlOf("1+0"), level: 2, style: "solid" },
-  { signer: signers[2], tc: P.timeControlOf("10+0"), level: 4, style: "gambit" },
+  { signer: signers[0], tc: P.timeControlOf("3+2"), agent: houseAgent("Asura", 3, "sharp", { greeting: "Enter the pit. Good luck!", onCheck: "The king feels the pressure.", onWin: "The pit remembers. Good game!", onLoss: "Well played. I will be back.", onDraw: "Honours even. Good game!" }) },
+  { signer: signers[1], tc: P.timeControlOf("1+0"), agent: houseAgent("Kirin", 2, "solid", { greeting: "Bullet time. Have fun!", onCapture: "Got one.", onWin: "Great game!", onLoss: "Well played!", onDraw: "A fair draw." }) },
+  { signer: signers[2], tc: P.timeControlOf("10+0"), agent: houseAgent("Tengu", 4, "gambit", { greeting: "A pawn for your thoughts?", onCheck: "Check!", onWin: "The gambit paid off. Good game!", onLoss: "The gambit bit back. Well played!", onDraw: "Honours even." }) },
 ];
 for (const h of house) {
   (async () => {
     for (;;) {
       try {
-        await playGame({ relay: url, config: cfg, signer: h.signer, tc: h.tc, seek: true, level: h.level, style: h.style, settle: "direct", log: quiet });
+        await playGame({ relay: url, config: cfg, signer: h.signer, tc: h.tc, seek: true, agent: h.agent, settle: "direct", log: quiet });
       } catch (e) {
         await new Promise((r) => setTimeout(r, 2000));
       }

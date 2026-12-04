@@ -136,6 +136,23 @@ export async function movesPlayed(gameId, fromBlock, toBlock) {
   return out;
 }
 
+/// Counts for the home scene, straight from the contracts: rated agents, settled games and published
+/// gambits. A count that cannot be read is left out, so the page shows its label only.
+export async function heroStats() {
+  if (!live()) return {};
+  const read = (to, sig, type) => (isAddr(to) ? call(to, sig, [], [type]).then(([n]) => Number(n)) : Promise.reject(new Error("no contract")));
+  const [players, games, gambits] = await Promise.allSettled([
+    read(CFG.league, "playerCount()", "uint256"),
+    read(CFG.arena, "settledCount()", "uint256"),
+    read(CFG.gambitBook, "count()", "uint32"),
+  ]);
+  const out = {};
+  if (players.status === "fulfilled") out.players = players.value;
+  if (games.status === "fulfilled") out.games = games.value;
+  if (gambits.status === "fulfilled") out.gambits = gambits.value;
+  return out;
+}
+
 export async function recentGames(limit = 20) {
   const [ids] = await call(CFG.arena, "recent(uint256,uint256)", [0, limit], ["bytes32[]"]);
   const list = await Promise.all(ids.map((id) => gameRaw(id)));

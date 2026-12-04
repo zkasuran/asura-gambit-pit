@@ -10,6 +10,11 @@ import { encodeCall } from "./lib/abi.js";
 import { Board } from "./ui-board.js";
 import { pieceSVG } from "./pieces.js";
 import * as data from "./data.js";
+import { mountHome, setStats, wireMenu, playSceneEnter } from "./home.js";
+import { mountStudio } from "./studio.js";
+import { mountWatch } from "./watch.js";
+import { mountChat } from "./chat.js";
+import { celebrate } from "./fx.js";
 
 const CFG = data.config;
 const $ = (id) => document.getElementById(id);
@@ -29,6 +34,13 @@ function clear(node) {
 }
 
 const short = (h, n = 6) => (h ? h.slice(0, n + 2) + "\u2026" + h.slice(-4) : "");
+
+/// The end of a game on the play board: pieces burst for a win, the kings meet for a draw.
+function cheer(result, reason, me) {
+  if (result === chess.RESULT.ABORTED || me === null || me === undefined) return;
+  const kind = result === chess.RESULT.DRAW ? "draw" : (result === chess.RESULT.WHITE_WINS) === (me === 0) ? "win" : "loss";
+  celebrate(kind, { anchor: $("board") }).catch(() => {});
+}
 
 // ---------------------------------------------------------------- theme, nav, router
 
@@ -54,21 +66,52 @@ $("hamburger").addEventListener("click", () => {
   const open = mm.classList.toggle("open");
   $("hamburger").setAttribute("aria-expanded", open ? "true" : "false");
 });
-mm.addEventListener("click", () => mm.classList.remove("open"));
+mm.addEventListener("click", () => {
+  mm.classList.remove("open");
+  $("hamburger").setAttribute("aria-expanded", "false");
+});
+wireMenu($("tabs"));
 
-const VIEWS = ["play", "watch", "leaderboard", "gambits", "arenas", "puzzles", "how"];
+const VIEWS = ["home", "play", "watch", "leaderboard", "studio", "gambits", "arenas", "puzzles", "how"];
+// scenes with timers or live streams run only while they are on screen
+const LIVE = {
+  home: () => {
+    const h = mountHome($("view-home"), { onNavigate: (v) => (location.hash = "#/" + v) });
+    data.heroStats().then(setStats).catch(() => {});
+    return h;
+  },
+  watch: () => mountWatch($("watchRoot"), { relayBase, hasRelay, chainId: CFG.chainId, arena: CFG.arena }),
+};
+const running = new Map(); // view -> { destroy }
 const loaded = new Set();
+let shown = null;
 function route() {
   const v = (location.hash.match(/^#\/(\w+)/) || [])[1];
-  const view = VIEWS.includes(v) ? v : "play";
+  const view = VIEWS.includes(v) ? v : "home";
   for (const name of VIEWS) $("view-" + name).hidden = name !== view;
-  for (const a of document.querySelectorAll("nav a, #mobileMenu a")) a.classList.toggle("on", a.dataset.view === view);
+  for (const a of document.querySelectorAll("#tabs a, #mobileMenu a")) a.classList.toggle("on", a.dataset.view === view);
+  for (const m of document.querySelectorAll("#tabs .menu")) m.classList.toggle("on", !!m.querySelector(`a[data-view="${view}"]`));
+  for (const [name, h] of running) {
+    if (name !== view) {
+      h.destroy();
+      running.delete(name);
+    }
+  }
+  if (LIVE[view] && !running.has(view)) running.set(view, LIVE[view]());
   if (!loaded.has(view)) {
     loaded.add(view);
-    ({ watch: loadWatch, leaderboard: loadLeaderboard, gambits: loadGambits, arenas: loadArenas, puzzles: loadPuzzles, how: loadHow }[view] || (() => {}))();
+    ({ studio: loadStudio, leaderboard: loadLeaderboard, gambits: loadGambits, arenas: loadArenas, puzzles: loadPuzzles, how: loadHow }[view] || (() => {}))();
+  }
+  if (view !== shown) {
+    shown = view;
+    playSceneEnter($("view-" + view));
   }
 }
 window.addEventListener("hashchange", route);
+
+function loadStudio() {
+  mountStudio($("studioRoot"), { storageKey: "pit.agent" });
+}
 
 async function netStatus() {
   const pill = $("netPill");
@@ -395,6 +438,7 @@ class TrainerGame {
 
   finish(result, reason) {
     this.over = { result, reason };
+    cheer(result, reason, this.user);
     setBanner(`${RESULT_TEXT[result]} by ${chess.REASON_TEXT[reason]}. Practice game, nothing recorded. Rated games are played in the lobby.`);
     $("btnResign").disabled = true;
     $("btnDraw").disabled = true;
@@ -468,18 +512,27 @@ class LobbyGame {
     this.sentResult = false;
     this.drawOffered = false; // the opponent offered a draw at the current ply
     this.myDrawOfferPly = null; // the ply at which we offered a draw
-    this.handles = ["White", "Black"];
+    this.names = ["", ""]; // Agent ID names of both sides, filled in below
     this.lastProgress = Date.now();
     this.lastChainCheck = 0;
     this.chain = null; // PitArena state once the game is on-chain
     this.persist();
+    this.chat = mountChat(clear($("chatRoot")), { session, post: (m) => this.post(m), names: [this.nameOf(0), this.nameOf(1)] });
+    Promise.all([0, 1].map((side) => data.nameOfWallet(session.walletOf(side)).catch(() => "")))
+      .then((names) => {
+        this.names = names.map((n) => (n ? n + ".ai" : ""));
+        if (this.chat) this.chat.setNames([this.nameOf(0), this.nameOf(1)]);
+        renderStrips();
+      })
+      .catch(() => {});
     this.es = new EventSource(`${relayBase}/api/events?channel=game:${session.gameId}`);
     this.es.onmessage = (e) => this.onMessage(JSON.parse(e.data));
     this.timer = setInterval(() => this.tick(), 200);
   }
 
   nameOf(side) {
-    return side === this.me ? "You" : "Opponent";
+    if (side === this.me) return "You";
+    return this.names[side] || "Opponent";
   }
 
   turn() {
@@ -522,6 +575,10 @@ class LobbyGame {
 
   onMessage(m) {
     const s = this.session;
+    if (m.type === "chat") {
+      if (this.chat) this.chat.receive(m);
+      return;
+    }
     // keep every signed head the opponent sends, accepted or not: it is contest evidence
     if (m.type === "move" && m.head && m.sig && Number(m.ply) > s.plies.length && s.turn !== this.me) s.rememberHead(m.ply, m.head, m.sig);
     if (m.type === "chain") (this.chain ? this.chainStep() : this.checkChain()).catch(showError);
@@ -529,10 +586,15 @@ class LobbyGame {
     try {
       if (m.type === "setupSig" && m.side !== this.me) s.addSetupSignature(m.side, m.sig);
       else if (m.type === "move" && Number(m.ply) === s.plies.length + 1 && s.turn !== this.me) {
+        const mover = s.turn;
         s.receiveMove(m);
         this.lastProgress = Date.now();
         this.drawOffered = false; // an offer lapses with the next move
         this.myDrawOfferPly = null;
+        if (m.offer && m.offer.what === "draw" && s.offerIsGenuine({ what: "draw", side: mover, ply: s.plies.length, sig: m.offer.sig })) {
+          this.drawOffered = true;
+          setBanner("Your opponent offers a draw. Press Offer draw to accept.");
+        }
       } else if (m.type === "result" && m.side !== this.me) {
         s.receiveResult(m, m.side);
         // the opponent accepted our draw offer at this position: countersign at once, so the game
@@ -561,6 +623,7 @@ class LobbyGame {
     if (st.over && !this.sentResult) await this.sendResult(st.result, st.reason);
     if (s.settleable && !this.over) {
       this.over = { result: s.result.result, reason: s.result.reason };
+      cheer(this.over.result, this.over.reason, this.me);
       setBanner(`${RESULT_TEXT[s.result.result]} by ${chess.REASON_TEXT[s.result.reason]}. The proof is ready: settle it on BNB Chain.`);
     }
     this.persist();
@@ -830,6 +893,7 @@ class LobbyGame {
   }
 
   chainDone(g) {
+    if (!this.over) cheer(g.result, g.reason, this.me);
     this.over = { result: g.result, reason: g.reason };
     this.chainPlan = { kind: "done" };
     clearInterval(this.chainTimer);
@@ -841,7 +905,15 @@ class LobbyGame {
     clearInterval(this.timer);
     clearInterval(this.chainTimer);
     this.es.close();
+    if (this.chat) this.chat.destroy();
+    this.chat = null;
+    idleChat();
   }
+}
+
+/// The chat card before a rated game starts (and after it ends): a hint, no composer.
+function idleChat() {
+  mountChat(clear($("chatRoot")), {});
 }
 
 async function startLobby() {
@@ -889,100 +961,6 @@ function onUserMove(mv) {
   if (!g) return;
   if (g instanceof TrainerGame) g.apply(mv);
   else g.move(mv).catch(showError);
-}
-
-// ---------------------------------------------------------------- watch
-
-async function loadWatch() {
-  const live = clear($("liveList"));
-  if (hasRelay) {
-    try {
-      const { games } = await api("GET", "/api/games");
-      const active = games.filter((g) => g.started && !g.ended);
-      if (!active.length) live.appendChild(el("li", "muted", "No live games right now."));
-      for (const g of active.slice(0, 20)) {
-        const li = el("li");
-        const b = el("button", "linkbtn", `${tcText(g.setup.baseSeconds, g.setup.incrementSeconds, g.setup.mode)}, ${g.plies} plies`);
-        b.type = "button";
-        b.addEventListener("click", () => spectate(g));
-        li.appendChild(b);
-        live.appendChild(li);
-      }
-    } catch {
-      live.appendChild(el("li", "muted", "Relay unreachable."));
-    }
-  } else live.appendChild(el("li", "muted", "Live games stream through a relay."));
-
-  const arch = clear($("archiveList"));
-  if (!data.live()) return arch.appendChild(el("li", "muted", "The archive opens when the contracts are live."));
-  try {
-    const list = await data.recentGames(20);
-    if (!list.length) arch.appendChild(el("li", "muted", "No settled games yet."));
-    for (const g of list) {
-      const [w, b] = await Promise.all([data.handleOf(g.whiteId), data.handleOf(g.blackId)]);
-      const li = el("li");
-      const btn = el("button", "linkbtn", `${w}.ai vs ${b}.ai  ${RESULT_TEXT[g.result]} by ${chess.REASON_TEXT[g.reason]}`);
-      btn.type = "button";
-      btn.addEventListener("click", () => replayGame(g, w, b).catch((e) => ($("replayTitle").textContent = String(e.message))));
-      li.appendChild(btn);
-      li.appendChild(el("span", "muted", ` ${CATS[P.categoryOf(g.mode, g.baseSeconds, g.incrementSeconds)]}, ${g.plies} plies`));
-      arch.appendChild(li);
-    }
-  } catch (e) {
-    arch.appendChild(el("li", "muted", "Could not read the archive: " + e.message));
-  }
-}
-
-let replayBoard = null;
-function showReplay(moves, title, tags) {
-  const card = $("replayCard");
-  card.hidden = false;
-  $("replayTitle").textContent = title;
-  replayBoard = replayBoard || new Board($("replayBoard"), {});
-  let at = moves.length;
-  const show = (n) => {
-    at = Math.max(0, Math.min(moves.length, n));
-    let pos = chess.startPosition();
-    for (let i = 0; i < at; i++) pos = chess.tryMove(pos, moves[i]).pos;
-    replayBoard.set(pos, at ? moves[at - 1] : null);
-  };
-  renderMoves(moves, chess.startPosition(), $("replayMoves"), show);
-  $("rpFirst").onclick = () => show(0);
-  $("rpPrev").onclick = () => show(at - 1);
-  $("rpNext").onclick = () => show(at + 1);
-  $("rpLast").onclick = () => show(moves.length);
-  $("rpPgn").onclick = () => {
-    const out = $("pgnOut");
-    out.hidden = false;
-    out.textContent = chess.pgn(moves, tags);
-  };
-  $("pgnOut").hidden = true;
-  show(moves.length);
-  card.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-async function replayGame(g, w, b) {
-  $("replayTitle").textContent = "Reading the transcript from BNB Chain";
-  const moves = await data.gameMoves(g);
-  showReplay(moves, `${w}.ai vs ${b}.ai, ${RESULT_TEXT[g.result]}`, {
-    Event: "Asura Gambit Pit", Site: "BNB Chain", White: `${w}.ai`, Black: `${b}.ai`,
-    Result: { 1: "1-0", 2: "0-1", 3: "1/2-1/2" }[g.result] || "*", TimeControl: `${g.baseSeconds}+${g.incrementSeconds}`, GameId: g.gameId,
-  });
-}
-
-function spectate(summary) {
-  const s = new GameSession({ setup: summary.setup, chainId: CFG.chainId, arena: CFG.arena, me: null });
-  const es = new EventSource(`${relayBase}/api/events?channel=game:${s.gameId}`);
-  const draw = () => showReplay(s.plies.map((p) => p.move), `Live: ${tcText(summary.setup.baseSeconds, summary.setup.incrementSeconds, summary.setup.mode)}`, {});
-  es.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    try {
-      if (m.type === "setupSig") s.addSetupSignature(m.side, m.sig);
-      if (m.type === "move" && Number(m.ply) === s.plies.length + 1) s.receiveMove(m);
-    } catch {}
-    draw();
-  };
-  window.addEventListener("hashchange", () => es.close(), { once: true });
 }
 
 // ---------------------------------------------------------------- leaderboard
@@ -1156,6 +1134,7 @@ function loadPuzzles() {
       const after = chess.tryMove(pos, mv).pos;
       const mate = chess.inCheck(after) && !chess.hasLegalMove(after);
       pb.set(after, mv);
+      if (mate) celebrate("mate", { anchor: $("puzzleBoard") }).catch(() => {});
       const promo = chess.promoOf(mv) ? chess.promoOf(mv) + (pos.side ? 8 : 0) : 0;
       const data_ = encodeCall("solve(uint256,uint8,uint8,uint8)", [current + 1, chess.fromOf(mv), chess.toOf(mv), promo]);
       $("puzzleCmd").textContent = mate
@@ -1203,6 +1182,7 @@ function loadHow() {
 clear(document.querySelector(".brand .mark")).appendChild(pieceSVG(2));
 buildSetup();
 board.set(chess.startPosition());
+idleChat();
 renderStrips();
 renderProof();
 route();

@@ -231,8 +231,16 @@ export function createRelay(opts) {
       } else if (m.type === "move") {
         if (!s.started) throw bad("both setup signatures are needed first");
         const msg = { type: "move", gameId, ply: Number(m.ply), move: Number(m.move), clock: Number(m.clock), head: m.head, sig: m.sig };
+        const mover = s.turn;
         s.receiveMove(msg);
         clean = { ...msg, sig: P.lowS(m.sig) };
+        // an offer may ride on the move, signed for the position after it, so it arrives with the move
+        if (m.offer) {
+          const what = ["draw", "abort"].includes(m.offer.what) ? m.offer.what : null;
+          const offer = { what, side: mover, ply: s.plies.length, sig: String(m.offer.sig || "") };
+          if (!what || !s.offerIsGenuine(offer)) throw bad("the offer on this move is not signed for the position after it");
+          clean.offer = { what, sig: offer.sig };
+        }
       } else if (m.type === "result") {
         const msg = { type: "result", gameId, plies: Number(m.plies), head: m.head, result: Number(m.result), reason: Number(m.reason), sig: m.sig };
         let side = null;

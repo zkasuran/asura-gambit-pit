@@ -1,0 +1,257 @@
+/* Watch scene and game chat. Scoped to .watch-host (the scene) and .chat-host (the chat),
+   built only from the site theme tokens in styles.css. No page scroll: panels scroll inside. */
+
+.watch-host { height: 100%; min-height: 0; overflow: hidden; }
+.watch {
+  height: 100%; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr);
+  gap: 12px; padding: 16px 20px 14px; background: var(--bg); color: var(--ink); overflow: hidden;
+}
+.watch *, .watch *::before, .watch *::after { box-sizing: border-box; }
+.watch h2, .watch h3, .watch p { margin: 0; }
+.watch h2 { font-size: clamp(22px, 2.2vw, 32px); letter-spacing: -.035em; line-height: 1.2; }
+.watch h3 { font-size: 13px; line-height: 1.35; }
+.watch p { color: var(--muted); }
+.watch [hidden] { display: none !important; }
+.watch button { font: inherit; -webkit-tap-highlight-color: transparent; }
+.muted { color: var(--muted); }
+
+/* ---------------------------------------------------------------- header */
+
+/* The global sheet fixes every <header> at var(--h) tall. Ours must size to its
+   text instead, or align-items: flex-end pushes the eyebrow under the top bar. */
+.watch-head {
+  height: auto; min-height: 0; z-index: auto; box-shadow: none;
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 18px;
+}
+.watch-head-text { min-width: 0; }
+.watch-eyebrow {
+  display: block; color: var(--acc); font-size: 11px; font-weight: 800;
+  letter-spacing: .13em; text-transform: uppercase; line-height: 1.45; margin-bottom: 4px;
+}
+.watch-sub { font-size: 13px; line-height: 1.45; margin-top: 6px; max-width: 60ch; }
+.watch-pill {
+  flex: 0 0 auto; border: 1px solid var(--edge); background: var(--panel); color: var(--muted);
+  border-radius: 999px; padding: 5px 12px; font-size: 11px; font-weight: 800; letter-spacing: .04em;
+  white-space: nowrap; transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;
+}
+.watch-pill.ok { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 45%, var(--edge)); background: color-mix(in srgb, var(--acc) 10%, var(--panel)); }
+.watch-pill.bad { color: var(--warn); border-color: var(--warn); }
+
+/* ---------------------------------------------------------------- layout */
+
+.watch-main {
+  display: grid; min-height: 0; gap: 12px; overflow: hidden;
+  grid-template-columns: minmax(190px, 250px) minmax(0, 1fr) minmax(250px, 330px);
+  grid-template-areas: "live stage side";
+}
+.watch-live-col { grid-area: live; }
+.watch-side-col { grid-area: side; }
+.watch-stage { grid-area: stage; }
+.watch-col, .watch-stage {
+  min-width: 0; min-height: 0; overflow: hidden; background: var(--panel);
+  border: 1px solid var(--edge); border-radius: var(--r); box-shadow: var(--shadow);
+}
+.watch-col { display: flex; flex-direction: column; }
+.watch-panel-head {
+  flex: 0 0 auto; display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding: 10px 12px 8px; border-bottom: 1px solid var(--edge);
+}
+.watch-panel-note { font-size: 10px; letter-spacing: .03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------------------------------------------------------------- lists */
+
+.watch-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 6px; list-style: none; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+.watch-side-col .watch-list { flex: 1 1 45%; }
+.watch-row { border-radius: 8px; }
+.watch-row.muted { padding: 8px 10px; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.watch-row.on { background: color-mix(in srgb, var(--acc) 10%, var(--panel2)); }
+.watch-game {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; gap: 1px 8px;
+  width: 100%; margin: 0; padding: 8px 10px; border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: var(--ink); text-align: left; cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+.watch-game:hover { background: var(--panel2); border-color: var(--edge); }
+.watch-game:active { transform: scale(.985); }
+.watch-names { grid-column: 2; font-size: 12px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-meta { grid-column: 2; font-size: 11px; color: var(--muted); }
+.watch-dot { grid-row: 1 / 3; grid-column: 1; align-self: center; width: 8px; height: 8px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 0 color-mix(in srgb, var(--acc) 60%, transparent); }
+.watch-list.stale .watch-dot { background: var(--muted); }
+@keyframes watch-ping { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--acc) 55%, transparent); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes watch-row-in { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: none; } }
+@keyframes watch-row-out { to { opacity: 0; transform: translateX(10px); } }
+.watch-row.watch-in { animation: watch-row-in 260ms ease both; }
+.watch-row.watch-out { animation: watch-row-out 400ms ease both; pointer-events: none; }
+
+.watch-skeleton { display: grid; gap: 7px; padding: 12px 10px; }
+.watch-skel-bar { height: 9px; border-radius: 999px; background: linear-gradient(100deg, var(--panel2) 30%, color-mix(in srgb, var(--acc) 22%, var(--panel2)) 50%, var(--panel2) 70%); background-size: 200% 100%; }
+.watch-skel-bar.short { width: 62%; }
+@keyframes watch-skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+.watch-skeleton .watch-skel-bar { animation: watch-skel 1.4s linear infinite; }
+
+/* ---------------------------------------------------------------- stage */
+
+.watch-stage { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.watch-stage-head { flex: 0 0 auto; display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
+.watch-stage-title { font-size: 15px; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-tag { flex: 0 0 auto; font-size: 11px; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.watch-strip { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.watch-pname { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-clock {
+  flex: 0 0 auto; font-variant-numeric: tabular-nums; font-size: 16px; font-weight: 800;
+  padding: 3px 9px; border-radius: 7px; background: var(--panel2); border: 1px solid var(--edge);
+  transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;
+}
+.watch-clock.run { background: var(--acc); border-color: var(--acc); color: var(--acc-ink); }
+.watch-clock.low:not(.run) { color: var(--warn); }
+
+/* The board never collapses: it always has a floor of 200px of height, so the
+   strips, controls and move list can never squeeze it to nothing. */
+.watch-boardbox { flex: 1 1 auto; min-height: 200px; min-width: 0; display: flex; align-items: center; justify-content: center; }
+.watch-board {
+  width: auto; height: 100%; min-height: 200px; max-height: 100%; max-width: 100%; aspect-ratio: 1 / 1;
+  grid-template-columns: repeat(8, minmax(0, 1fr)); grid-template-rows: repeat(8, minmax(0, 1fr));
+  border-radius: 6px; overflow: hidden; box-shadow: var(--shadow);
+}
+.watch-host .sq { width: auto; height: auto; min-width: 0; min-height: 0; padding: 0; border: 0; position: relative; cursor: default; }
+.watch-host .sq svg { width: 100%; height: 100%; display: block; }
+.watch-host .sq.l { background: var(--sq-light); }
+.watch-host .sq.d { background: var(--sq-dark); }
+.watch-host .sq.last::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--sq-last, var(--acc)) 55%, transparent); }
+.watch-host .sq.check { box-shadow: inset 0 0 0 100px color-mix(in srgb, var(--sq-check, var(--warn)) 55%, transparent); }
+@keyframes watch-arrive { 0% { transform: scale(.4); opacity: .2; } 60% { transform: scale(1.08); } 100% { transform: scale(1); opacity: 1; } }
+@keyframes watch-capture { 0% { transform: scale(1); } 45% { transform: scale(1.22); } 100% { transform: scale(1); } }
+.watch-host .sq.watch-arrive svg { animation: watch-arrive 320ms cubic-bezier(.2, .8, .2, 1) both; }
+.watch-host .sq.watch-cap svg { animation: watch-capture 380ms cubic-bezier(.2, .8, .2, 1) both; }
+
+.watch-controls { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.watch-nav {
+  border: 1px solid var(--edge); background: var(--panel2); color: var(--ink); border-radius: 7px;
+  padding: 5px 11px; font-size: 12px; font-weight: 700; cursor: pointer;
+  transition: transform 150ms ease, border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+.watch-nav:hover:not(:disabled) { border-color: var(--acc); color: var(--acc); }
+.watch-nav:active:not(:disabled) { transform: scale(.96); }
+.watch-nav:disabled { opacity: .45; cursor: default; }
+
+.watch-movesbox { flex: 0 0 auto; max-height: 148px; min-height: 30px; overflow: hidden; border: 1px solid var(--edge); border-radius: 8px; background: var(--panel2); }
+.watch-moves { margin: 0; padding: 6px 10px; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; list-style: none; columns: 2; column-gap: 18px; }
+.watch-moverow { break-inside: avoid; display: flex; gap: 7px; font-size: 12px; line-height: 1.75; font-variant-numeric: tabular-nums; }
+.watch-moverow.muted { color: var(--muted); }
+.watch-mvno { color: var(--muted); min-width: 26px; }
+.watch-mv { font-weight: 700; }
+.watch-mv-link { cursor: pointer; border-radius: 4px; padding: 0 3px; transition: background-color 140ms ease, color 140ms ease; }
+.watch-mv-link:hover { background: color-mix(in srgb, var(--acc) 16%, transparent); }
+.watch-mv.cur { color: var(--acc-ink); background: var(--acc); border-radius: 4px; padding: 0 3px; }
+
+.watch-banner {
+  flex: 0 0 auto; text-align: center; font-size: 13px; font-weight: 800; color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 10%, var(--panel)); border: 1px solid color-mix(in srgb, var(--acc) 35%, var(--edge));
+  border-radius: 8px; padding: 7px 10px;
+}
+.watch-pgn {
+  flex: 0 0 auto; max-height: 140px; overflow: auto; margin: 0; padding: 9px 11px;
+  background: var(--panel2); border: 1px solid var(--edge); border-radius: 8px;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10.5px; line-height: 1.5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ink);
+  scrollbar-width: thin; scrollbar-color: var(--edge) transparent;
+}
+
+/* ---------------------------------------------------------------- side column */
+
+.chat-slot { flex: 1 1 55%; min-height: 0; display: flex; padding: 8px; border-bottom: 1px solid var(--edge); overflow: hidden; }
+
+/* ---------------------------------------------------------------- chat (also used by the play scene) */
+
+.chat-host { flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
+.chat { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.chat-log { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; padding: 4px 2px; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+.chat-empty { font-size: 11px; line-height: 1.5; margin: 2px 0; }
+.chat-line { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; max-width: 86%; border-radius: 10px; padding: 5px 9px; background: var(--panel2); border: 1px solid var(--edge); }
+.chat-line .chat-who { font-size: 9.5px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; color: var(--acc); }
+.chat-line .chat-text { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; }
+.chat-line.chat-b { align-self: flex-end; align-items: flex-end; background: color-mix(in srgb, var(--acc) 9%, var(--panel)); border-color: color-mix(in srgb, var(--acc) 30%, var(--edge)); }
+.chat-line.chat-mine { align-self: flex-end; align-items: flex-end; background: var(--acc); border-color: var(--acc); }
+.chat-line.chat-mine .chat-who { color: color-mix(in srgb, var(--acc-ink) 75%, var(--acc)); }
+.chat-line.chat-mine .chat-text { color: var(--acc-ink); }
+@keyframes chat-pop { from { opacity: 0; transform: translateY(6px) scale(.96); } to { opacity: 1; transform: none; } }
+.chat-line.chat-in { animation: chat-pop 240ms cubic-bezier(.2, .8, .2, 1) both; }
+
+.chat-say { flex: 0 0 auto; display: grid; gap: 6px; }
+.chat-row { display: flex; gap: 6px; }
+.chat-input {
+  flex: 1; min-width: 0; margin: 0; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 8px;
+  background: var(--bg); color: var(--ink); font: inherit; font-size: 12px;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.chat-input:focus { outline: 0; border-color: var(--acc); box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 16%, transparent); }
+.chat-send {
+  flex: 0 0 auto; border: 0; border-radius: 8px; background: var(--acc); color: var(--acc-ink);
+  padding: 8px 14px; font-size: 12px; font-weight: 800; cursor: pointer;
+  transition: transform 150ms ease, opacity 150ms ease;
+}
+.chat-send:hover:not(:disabled) { transform: translateY(-1px); }
+.chat-send:active:not(:disabled) { transform: scale(.96); }
+.chat-send:disabled { opacity: .5; cursor: default; }
+.chat-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-height: 13px; }
+.chat-counter { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.chat-counter.warn { color: var(--warn); font-weight: 800; }
+.chat-err { font-size: 10px; color: var(--warn); overflow-wrap: anywhere; text-align: right; }
+.chat-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chat-chip {
+  border: 1px solid var(--edge); background: var(--panel); color: var(--ink); border-radius: 999px;
+  padding: 3px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+.chat-chip:hover { border-color: var(--acc); color: var(--acc); }
+.chat-chip:active { transform: scale(.95); }
+
+/* ---------------------------------------------------------------- responsive, no page scroll */
+
+@media (max-width: 1100px) {
+  .watch-main {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    grid-template-areas:
+      "stage stage"
+      "live side";
+    grid-template-rows: minmax(0, 1fr) minmax(150px, 240px);
+  }
+  .watch-movesbox { max-height: 108px; }
+}
+
+/* Phone: the stage row never shrinks below the stage's own content, so the board
+   keeps at least 200px and no panel ever paints over the next one. Whatever does
+   not fit scrolls inside the scene, never the page. */
+@media (max-width: 720px) {
+  .watch { padding: 12px 10px 10px; gap: 10px; }
+  .watch-sub { display: none; }
+  .watch-main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "stage"
+      "live"
+      "side";
+    grid-template-rows: minmax(max-content, 1fr) minmax(96px, 140px) minmax(110px, 170px);
+    overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-width: thin; scrollbar-color: var(--edge) transparent;
+  }
+  .watch-movesbox { max-height: 120px; }
+  .watch-moves { columns: 1; }
+  .watch-head { align-items: center; }
+  .chat-slot { border-bottom: 0; }
+}
+
+/* ---------------------------------------------------------------- motion */
+
+@media (prefers-reduced-motion: reduce) {
+  .watch-row.watch-in, .watch-row.watch-out,
+  .watch-skeleton .watch-skel-bar,
+  .chat-line.chat-in { animation: none !important; }
+  .watch-dot { animation: none !important; }
+  .watch-game, .watch-nav, .chat-send, .chat-chip { transition: none !important; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .watch-dot { animation: watch-ping 1.6s ease-out infinite; }
+}
