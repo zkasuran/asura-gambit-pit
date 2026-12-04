@@ -611,6 +611,8 @@ class LobbyGame {
       setBanner(`Refused a message from the relay: ${e.code || e.message}`, "warn");
     }
     if (s.started) {
+      // the "sign the setup" banner is stale once both signatures are in
+      if (!$("signCard").hidden) setBanner(`Both signatures are in. The game is on: you play ${this.me === 0 ? "white" : "black"}.`);
       $("signCard").hidden = true;
       s.start();
     }

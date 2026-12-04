@@ -1,10 +1,16 @@
 #!/usr/bin/env node
 // The friendly command-line editor for the same agent.json and agp1 share codes as the studio.
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import * as A from "../web/lib/agentconfig.js";
 import * as P from "../web/lib/protocol.js";
+
+/// A file under the current folder is shown relative to it ("agent.json"), anything else in full.
+const shown = (file) => {
+  const rel = relative(process.cwd(), file);
+  return rel && !rel.startsWith("..") && !rel.startsWith(sep) ? rel : file;
+};
 
 const HELP = `Asura Gambit Pit agent config
 
@@ -89,7 +95,7 @@ function writeConfig(file, cfg) {
   } finally {
     if (existsSync(temp)) unlinkSync(temp);
   }
-  console.log(`Saved ${file}`);
+  console.log(`Saved ${shown(file)}`);
 }
 
 function address(value, label) {
@@ -188,7 +194,7 @@ async function main() {
       console.log(`${cfg.name}: ${A.describe(cfg)}`);
       console.log(`Brain: ${cfg.brain.kind}. Openings: ${cfg.openings.white.length} white and ${cfg.openings.black.length} black plies.`);
       console.log(`Games: ${cfg.play.games}. Settlement: ${cfg.play.settle}. Chat: ${cfg.chat.enabled ? "on" : "off"}.`);
-      console.log(`File: ${target}`);
+      console.log(`File: ${shown(target)}`);
     }
     return;
   }
@@ -201,7 +207,7 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    console.log(`Valid: ${target}. ${A.describe(cfg)}`);
+    console.log(`Valid: ${shown(target)}. ${A.describe(cfg)}`);
     return;
   }
 
