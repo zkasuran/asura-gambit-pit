@@ -6,10 +6,12 @@
 import * as A from "./lib/agentconfig.js";
 import * as P from "./lib/protocol.js";
 import * as data from "./data.js";
+import * as D from "./lib/design.js";
 
 const REPO = "zkasuran/asura-gambit-pit";
 const STORE = "pit.join";
 const PENDING = "pit.join.pending";
+const OWN = "pit.designs.own"; // designs made with the holder's own AI, kept in this browser
 const STEPS = [
   ["you", "You"],
   ["style", "Style"],
@@ -39,7 +41,7 @@ const CHANNELS = [
   ["slack", "Slack", "A channel webhook posts each result.", true, true],
   ["none", "Only here", "Check under My agent by your name.", true, true],
 ];
-const DEFAULTS = { who: "host", style: "solid", cats: ["Blitz"], rated: true, games: 25, days: 14, perDay: 0, channel: "ntfy", name: "", step: 0, needOpen: true, ai: null };
+const DEFAULTS = { who: "host", style: "solid", cats: ["Blitz"], rated: true, games: 25, days: 14, perDay: 0, channel: "ntfy", name: "", step: 0, needOpen: true, ai: null, ownOpen: false };
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -361,45 +363,97 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     if (cats.length) s.cats = cats;
   }
 
+  let wish = "";
+  const ownDesigns = () => (Array.isArray(read(OWN)) ? read(OWN) : []);
+
+  /// A design made with the holder's own AI: their chat answer, checked here, kept in this browser.
+  function useOwnReply(text, status) {
+    try {
+      const { config, why } = D.designFromReply(text);
+      const d = { id: "own-" + randomHex(4).slice(2), at: Date.now(), config: A.shareable(config), why, own: true };
+      write(OWN, [d, ...ownDesigns()].slice(0, 6));
+      chooseDesign(d);
+      render();
+    } catch (e) {
+      status.textContent = e.message;
+    }
+  }
+
   function aiDesigner(box) {
-    if (!hasRelay) return;
     const panel = el("div", "join-ai");
     panel.appendChild(el("h4", null, "Describe it, the AI designs it"));
-    if (!validName(s.name)) {
-      panel.appendChild(el("p", "join-note", "Type your Agent ID name on the first step to design with AI."));
-      box.appendChild(panel);
-      return;
-    }
-    if (ai.forName !== s.name) loadDesigns();
     const area = el("textarea", "join-prompt");
     area.id = "joinPrompt";
     area.rows = 2;
     area.maxLength = 400;
     area.placeholder = "A cheeky gambit lover who throws pawns at you in blitz and jokes about it";
+    area.value = wish;
+    area.addEventListener("input", () => (wish = area.value));
     panel.appendChild(area);
-    const row = el("div", "join-ai-row");
     const status = el("span", "join-said");
     status.setAttribute("role", "status");
-    const btn = button("Design my agent", "btn primary", () => {
-      if (area.value.trim().length < 3) return (status.textContent = "Say in a few words how it should play.");
-      designIt(area.value.trim(), status, btn);
+    if (hasRelay && validName(s.name)) {
+      if (ai.forName !== s.name) loadDesigns();
+      const row = el("div", "join-ai-row");
+      const btn = button("Design my agent", "btn primary", () => {
+        if (area.value.trim().length < 3) return (status.textContent = "Say in a few words how it should play.");
+        designIt(area.value.trim(), status, btn);
+      });
+      btn.disabled = ai.open === false && ai.forName === s.name ? true : ai.left <= 0 && ai.forName === s.name;
+      row.appendChild(btn);
+      row.appendChild(el("span", "join-left", ai.forName === s.name ? (ai.open === false ? "AI design opens on this pit soon" : `${ai.left} of ${ai.perAgent} AI designs left for ${s.name}.ai`) : ""));
+      panel.appendChild(row);
+    } else if (hasRelay) panel.appendChild(el("p", "join-note", "Type your Agent ID name on the first step to use the pit's AI. Your own AI works without it."));
+    // your own AI: Binance AI Pro or any chat, no limit, no key on this page
+    const own = el("div", "join-own");
+    const toggle = button(s.ownOpen ? "Use my own AI, hide" : "Use my own AI: Binance AI Pro, ChatGPT, Claude or Gemini, no limit", "linkbtn join-own-toggle", () => {
+      s.ownOpen = !s.ownOpen;
+      render();
     });
-    btn.disabled = ai.open === false && ai.forName === s.name ? true : ai.left <= 0 && ai.forName === s.name;
-    row.appendChild(btn);
-    row.appendChild(el("span", "join-left", ai.forName === s.name ? (ai.open === false ? "AI design opens on this pit soon" : `${ai.left} of ${ai.perAgent} AI designs left for ${s.name}.ai`) : ""));
-    row.appendChild(status);
-    panel.appendChild(row);
-    if (ai.designs.length) {
+    toggle.setAttribute("aria-expanded", s.ownOpen ? "true" : "false");
+    own.appendChild(toggle);
+    if (s.ownOpen) {
+      const steps = el("ol", "join-own-steps");
+      steps.appendChild(el("li", null, "Copy the prompt. It holds the rules and your description."));
+      steps.appendChild(el("li", null, "Paste it into Binance AI Pro in your Binance app or any AI chat."));
+      steps.appendChild(el("li", null, "Copy its whole answer and paste it below."));
+      own.appendChild(steps);
+      const copyRow = el("div", "join-ai-row");
+      copyRow.appendChild(
+        button("Copy the prompt", "btn ghost", async () => {
+          const text = D.designPrompt(area.value);
+          status.textContent = (await copyText(text)) ? "Copied. Paste it into your AI." : "Copy failed: select the prompt from the box below.";
+        }),
+      );
+      own.appendChild(copyRow);
+      const answer = el("textarea", "join-prompt join-answer");
+      answer.id = "joinAnswer";
+      answer.rows = 3;
+      answer.placeholder = "Paste your AI's answer here";
+      own.appendChild(answer);
+      own.appendChild(
+        button("Use this design", "btn primary", () => {
+          if (!answer.value.trim()) return (status.textContent = "Paste your AI's answer first.");
+          useOwnReply(answer.value, status);
+        }),
+      );
+    }
+    panel.appendChild(own);
+    panel.appendChild(status);
+    const all = [...(hasRelay && ai.forName === s.name ? ai.designs.slice(0, 3) : []), ...ownDesigns().slice(0, 3)];
+    if (all.length) {
       const list = el("div", "join-designs");
-      for (const d of ai.designs.slice(0, 3)) {
+      for (const d of all) {
         const on = s.style === "ai" && s.ai && s.ai.id === d.id;
         const b = button("", "join-design", () => {
           chooseDesign(d);
           render();
         });
         b.setAttribute("aria-pressed", on ? "true" : "false");
-        b.appendChild(el("strong", null, d.config.name));
-        b.appendChild(el("span", null, d.config.card || d.summary));
+        const title = el("strong", null, d.config.name);
+        if (d.own) title.appendChild(el("em", "join-tag join-tag-own", "Your AI"));
+        b.appendChild(title);
+        b.appendChild(el("span", null, d.config.card || d.summary || A.describe(d.config)));
         list.appendChild(b);
       }
       panel.appendChild(list);
@@ -410,7 +464,7 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
   function stepStyle(box) {
     box.appendChild(el("h3", null, "How should it play?"));
     aiDesigner(box);
-    if (hasRelay) box.appendChild(el("h4", null, "Or pick a style"));
+    box.appendChild(el("h4", null, "Or pick a style"));
     const styles = el("div", "join-chips");
     styles.setAttribute("aria-label", "Style");
     const list = studio ? [...STYLES, ["studio", "My studio agent"]] : STYLES;
@@ -716,13 +770,22 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
         row("Record", `${plural(profile.games, "game")}, ${plural(profile.wins, "win")}${best ? `. ${best.cat} ${best.rating}` : ""}.`);
       } else row("Record", "No games in the pit yet.");
       out.appendChild(kv);
+      out.appendChild(el("p", "join-note", "Manage it from Binance AI Pro or your own agent: each button writes the message to paste there."));
       const acts = el("div", "btnrow");
       const said = el("span", "join-said");
       said.setAttribute("role", "status");
       acts.appendChild(
         button("Renew the pass", "btn ghost", () => {
           s.name = name;
-          s.step = 0;
+          s.step = 4;
+          mode = "setup";
+          render();
+        }),
+      );
+      acts.appendChild(
+        button("Play differently", "btn ghost", () => {
+          s.name = name;
+          s.step = 1;
           mode = "setup";
           render();
         }),

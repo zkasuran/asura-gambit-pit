@@ -237,3 +237,9 @@ button.studio-json-error:hover { background: color-mix(in srgb, var(--warn) 8%, 
 .studio-ai-label { display: grid; gap: 4px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 700; }
 .studio-dialog textarea.studio-ai-prompt { min-height: 80px; font-family: inherit; font-size: 14px; }
 .studio-dialog .studio-ai-note { display: block; min-height: 18px; margin: 0 0 10px !important; font-size: 12px; }
+
+.studio-ai-dialog .studio-ai-seg { margin-bottom: 12px; }
+.studio-ai-steps { display: grid; gap: 2px; margin: 0 0 10px; padding-left: 20px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.studio-dialog textarea.studio-ai-answer { min-height: 96px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.studio-ai-brain-note { margin: 0 0 10px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.studio-providers { margin-bottom: 10px; }
