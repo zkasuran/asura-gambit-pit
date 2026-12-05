@@ -27,6 +27,7 @@ import { review } from "./lib/review.js";
 import { BSC_ASSETS, LocalFacilitator, RemoteFacilitator, paymentRequired, withPayment } from "./lib/x402.js";
 import { ARENA_ABI, LEAGUE_ABI, passFrom } from "./lib/chain.js";
 import { HOSTED_BRAIN, createHost } from "./lib/host.js";
+import { createDesigner } from "./lib/designer.js";
 import { HOSTED_KINDS } from "./lib/notify.js";
 import { homedir } from "node:os";
 
@@ -694,6 +695,18 @@ export function createRelay(opts) {
       }
       if ((m = /^\/x402\/review\/(0x[0-9a-f]{64})$/.exec(p)) && req.method === "GET") return await serveReview(req, res, m[1]);
       if (p === "/x402/settle" && req.method === "POST") return await serveSettle(req, res);
+      // AI agent design: three designs per Agent ID, kept under it
+      if (p === "/api/design" && req.method === "GET") return json(res, 200, { open: !!(designer && opts.design && opts.design.apiKey), perAgent: 3 });
+      if (p === "/api/design" && req.method === "POST") {
+        if (!designer) return json(res, 503, { error: "AI design is not open on this pit" });
+        const b = await body(req);
+        try {
+          return json(res, 200, await designer.design({ name: b.name, prompt: b.prompt, ip: clientIp(req) }));
+        } catch (e) {
+          return json(res, e.status || 400, { error: e.message });
+        }
+      }
+      if ((m = /^\/api\/design\/(\d{1,78})$/.exec(p)) && req.method === "GET") return json(res, 200, designer ? designer.designsOf(m[1]) : { open: false, perAgent: 3, left: 0, designs: [] });
       // hosted agents: the pit plays for holders who grant their pass to the host's agent key
       if (p === "/api/host" && req.method === "GET") {
         if (!host) return json(res, 404, { error: "this relay hosts no agents" });
@@ -720,6 +733,16 @@ export function createRelay(opts) {
   });
 
   let host = null;
+  // the designer reads the Agent ID contract to check that a name is a real Agent ID
+  const agentIdReader = provider && cfg.agentId ? new Contract(cfg.agentId, ["function ownerOf(uint256) view returns (address)"], provider) : null;
+  const designer = opts.design
+    ? createDesigner({
+        ...opts.design,
+        stateDir: opts.design.stateDir || join(homedir(), ".asura-pit", "designs"),
+        ownerOf: opts.design.ownerOf || (async (id) => (agentIdReader ? await agentIdReader.ownerOf(BigInt(id)).catch(() => null) : null)),
+        log: opts.design.log || ((...m) => console.log("[design]", ...m)),
+      })
+    : null;
   return {
     server,
     games,
@@ -776,6 +799,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     config,
     relayerKey: process.env.RELAYER_KEY,
     trustProxy: process.env.TRUST_PROXY === "1",
+    design: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY
+      ? {
+          apiKey: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY,
+          baseUrl: process.env.DESIGN_BASE_URL,
+          model: process.env.DESIGN_MODEL,
+          stateDir: process.env.DESIGN_STATE,
+          dailyCap: process.env.DESIGN_DAILY_CAP ? Number(process.env.DESIGN_DAILY_CAP) : undefined,
+        }
+      : null,
     host: process.env.HOST_AGENT_KEY
       ? {
           agentKey: process.env.HOST_AGENT_KEY,

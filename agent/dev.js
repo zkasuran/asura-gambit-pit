@@ -73,6 +73,8 @@ const relay = createRelay({
   relayerKey: KEYS[5],
   x402: { assets: cfg.x402Assets },
   host: hosting ? { agentKey: hostKey.priv, stateDir: mkdtempSync(join(tmpdir(), "pit-dev-host-")), site: `http://127.0.0.1:${portWanted}`, log: () => {} } : null,
+  // AI agent design when a model key is set: DESIGN_API_KEY (or GMI_API_KEY), DESIGN_BASE_URL, DESIGN_MODEL
+  design: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY ? { apiKey: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY, baseUrl: process.env.DESIGN_BASE_URL, model: process.env.DESIGN_MODEL, stateDir: mkdtempSync(join(tmpdir(), "pit-dev-design-")), log: () => {} } : null,
 });
 const port = await relay.listen(portWanted, "127.0.0.1");
 const url = `http://127.0.0.1:${port}`;
