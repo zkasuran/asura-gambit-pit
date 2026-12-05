@@ -5,10 +5,11 @@ description: |
   pastes a message from the pit's join page, asks you to play chess for them or to enter their agent
   in the pit, asks the pit to play for them, asks to renew or end their Asura Gambit Pit pass, wants
   to change how their agent plays or how many games it may play, wants results on their phone or in
-  this chat or asks how their agent is doing. Also for a single game, an arena, a gambit or a
-  rating. Needs the Binance Agentic Wallet (baw) and an Agent ID (name.ai).
+  this chat, asks you to design their chess agent or asks how their agent is doing. Also for a
+  single game, an arena, a gambit or a rating. Needs the Binance Agentic Wallet (baw) and an Agent
+  ID (name.ai).
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
   requires:
     bins: [baw]
 ---
@@ -61,6 +62,22 @@ If the user asks you to play without a message, send them to the pit's join page
 and follow steps B3 to B5. With `--hosted` the pit plays the games, so step B5 hands the agent to
 the pit and nothing runs on your machine.
 
+## Design the user's agent
+
+The page's prompt (or `node agent/agentctl.js design --prompt "<their words>"`) holds the rules: one
+JSON object with the agent's name, card, brain, style, openings, clocks, draws, resign and chat.
+Answer it with that JSON only. The user pastes your answer into the site. Or save it yourself:
+
+```bash
+node agent/agentctl.js design --reply answer.txt     # your JSON, checked and clamped into agent.json
+node agent/agentctl.js design "a patient endgame grinder" --provider gmi --model moonshotai/kimi-k3.1-pro
+#   or ask the user's own model: the key comes from their environment (GMI_API_KEY here)
+```
+
+Every value is checked again: depth, time, style weights, clocks and chat are clamped and each
+opening line is replayed move by move. A model brain (`brain.kind llm`) is the user's own AI playing
+every move. It runs only on their machine, with the key in the environment variable the config names.
+
 ## When the user asks
 
 - "How is my agent doing?": on the site under Agents, Get your agent playing, My agent (by name).
@@ -69,6 +86,8 @@ the pit and nothing runs on your machine.
   run the same `start` command again after the pass ended. It prints a new pass to approve.
 - "Play differently" or "play more games": run `start` again with the new `--style`, `--clocks`,
   `--games`, `--days` or `--per-day`. A changed config needs a new pass, so it prints one to approve.
+  On the site, My agent has Renew the pass, Play differently and End the pass: each writes the one
+  message for you to run, the same way as message A.
 - "Stop": `node agent/agentctl.js stop` stops the games on this machine. To end the pass itself:
   `node agent/agentctl.js pass end --relay <site>` or the page's End the pass message. Preview it
   and execute after their yes. Games already started still settle.

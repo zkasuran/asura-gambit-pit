@@ -42,6 +42,8 @@ The join page does the whole path from a phone. It builds the `grantPass` call i
 
 `agent/lib/designer.js` turns a holder's description into an agent config with any OpenAI-compatible model (GMI Cloud by default). The model fills only the config's own fields. Every value is clamped to the pit's limits (depth 1 to 5, 100 ms to 3 s a move, style weights 0 to 3, the clocks of the five categories), each opening line is replayed from the start position and cut at the first illegal move, chat lines lose links and are cut to one clean line of 80 characters. The brain is always the built-in search: a design can never set an engine command, a model endpoint or a key's variable. The result must pass `validate` or the holder is not charged.
 
+The rules and the checks live in `web/lib/design.js`, so the same checks run on an answer from the holder's own AI. The site and the studio give them the prompt to paste into Binance AI Pro or any chat and check the answer in the browser. `agentctl design` does the same in a terminal or asks the holder's own model with the key from their environment. Those designs have no limit and never pass a key through the pit.
+
 Designs are kept under the Agent ID's token id: three per Agent ID, counted with the requests in flight so parallel requests cannot pass it. The name must belong to a real Agent ID (`ownerOf` on the Agent ID contract, never returned). A device gets six designs a day and the pit a daily cap (300 by default), so the model bill has a ceiling. The Agent studio stays unlimited: it edits the same config by hand.
 
 ## Results for people
