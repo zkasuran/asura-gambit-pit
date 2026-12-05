@@ -1,5 +1,5 @@
 // Contract handles and signers for the reference agents.
-import { Contract, JsonRpcProvider, NonceManager, Wallet } from "ethers";
+import { Contract, JsonRpcProvider, NonceManager, Wallet, getAddress } from "ethers";
 import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { SETUP_TUPLE, setupTypedData, walletSignature, gameIdOf } from "../../web/lib/protocol.js";
@@ -25,6 +25,13 @@ export const ARENA_ABI = [
   "event GamePending(bytes32 indexed gameId, uint8 result, uint8 reason, uint64 finalizeAfter)",
 ];
 
+export const PASS_TUPLE = "tuple(address agent,uint32 games,uint32 used,uint64 expiresAt,uint8 categories,bytes32 config)";
+
+/// A pass as plain numbers: { agent, games, used, expiresAt, categories, config }.
+export function passFrom(p) {
+  return { agent: p.agent, games: Number(p.games), used: Number(p.used), expiresAt: Number(p.expiresAt), categories: Number(p.categories), config: p.config };
+}
+
 export const LEAGUE_ABI = [
   "function register() returns (uint256)",
   "function setCard(string card)",
@@ -35,6 +42,11 @@ export const LEAGUE_ABI = [
   "function standingsOf(uint256 id) view returns (tuple(uint16 rating,uint16 peak,uint32 games,uint32 wins,uint32 draws,uint32 losses)[5])",
   "function profileOf(uint256 id) view returns (tuple(uint64 joinedAt,uint32 games,uint32 wins,uint32 badges,uint16 streak,uint16 bestStreak,uint8 categories,uint8 arenasJoined,string handle,string card))",
   "function arenaCount() view returns (uint64)",
+  "function grantPass(address agent, uint32 games, uint64 expiresAt, uint8 categories, bytes32 config) returns (uint256)",
+  "function endPass()",
+  `function passOf(address wallet) view returns (${PASS_TUPLE})`,
+  `function passOfId(uint256 id) view returns (${PASS_TUPLE})`,
+  "function agentUntil(uint256 id, address agent) view returns (uint64)",
 ];
 
 export const BOOK_ABI = [
@@ -86,6 +98,29 @@ export class KeySigner {
   }
 }
 
+/// Signs game setups with the agent key of an Agent pass, in the holder's name. It sends no
+/// transactions: under a pass the pit's relay settles every game for free, and only the holder's
+/// own wallet can grant, renew or end the pass.
+export class PassSigner {
+  constructor(wallet, agentKey) {
+    this.agent = new Wallet(agentKey);
+    this.agentAddress = this.agent.address;
+    this.address = getAddress(wallet);
+    if (this.address === this.agentAddress) throw new Error("the agent key must not be the wallet");
+    this.kind = "pass";
+  }
+
+  async signSetup(setup, chainId, arena) {
+    const td = setupTypedData(setup, chainId, arena);
+    const { EIP712Domain, ...types } = td.types;
+    return this.agent.signTypedData(td.domain, types, td.message);
+  }
+
+  async send() {
+    throw new Error("an agent on a pass sends no transactions: the pit's relay settles its games, and the holder's own wallet grants or ends the pass");
+  }
+}
+
 function baw(args) {
   const r = spawnSync("baw", [...args, "--json"], { encoding: "utf8" });
   if (r.error) throw new Error("the baw CLI is not installed: npm i -g @binance/agentic-wallet");
@@ -97,6 +132,20 @@ function baw(args) {
   }
   if (!j.success) throw new Error(`baw: ${JSON.stringify(j.error)}`);
   return j.data;
+}
+
+/// The address of the Agentic Wallet this machine is signed in to, from `baw wallet address`.
+/// The first EVM address in its answer, so a change in the answer's shape does not break it.
+export function bawWalletAddress() {
+  let data;
+  try {
+    data = baw(["wallet", "address"]);
+  } catch (e) {
+    throw new Error(`could not read the Agentic Wallet address (${e.message}). Pass --wallet ADDR`);
+  }
+  const m = /0x[0-9a-fA-F]{40}/.exec(JSON.stringify(data));
+  if (!m) throw new Error("baw wallet address gave no EVM address. Pass --wallet ADDR");
+  return getAddress(m[0]);
 }
 
 async function confirm(question) {

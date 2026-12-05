@@ -113,10 +113,10 @@ test("validate reports every core scalar field with its exact path", () => {
     ["brain.uci.command", "x".repeat(201)], ["brain.uci.movetimeMs", 0],
     ["brain.llm.baseUrl", "http://example.com/v1"], ["brain.llm.model", 3], ["brain.llm.keyEnv", "BAD-NAME"], ["brain.llm.timeoutMs", 0],
     ["style.material", 4], ["style.attack", -0.1], ["style.structure", "high"],
-    ["play.rated", "yes"], ["play.seek", 1], ["play.games", 0], ["play.games", 101], ["play.gambitId", -1], ["play.arenaId", 1.5],
+    ["play.rated", "yes"], ["play.seek", 1], ["play.games", 0], ["play.games", 1001], ["play.perDay", -1], ["play.perDay", 201], ["play.gambitId", -1], ["play.arenaId", 1.5],
     ["play.maxPlies", 19], ["play.maxPlies", 1201], ["play.settle", "automatic"],
     ["draws.accept", "sometimes"], ["draws.offerAtPly", -1], ["resign.enabled", "yes"], ["resign.belowCp", 1], ["resign.afterPly", -1],
-    ["chat.enabled", "yes"],
+    ["chat.enabled", "yes"], ["pass.games", 0], ["pass.games", 1001], ["pass.days", 0], ["pass.days", 91], ["notify.game", "yes"],
   ];
   for (const [path, value] of cases) {
     const cfg = A.normalize(A.DEFAULTS);
@@ -265,4 +265,58 @@ test("agentctl prints presets help and a setCard preview command", () => {
   assert.match(run.stdout, new RegExp(league));
   assert.equal(cli(["presets"]).status, 0);
   assert.match(cli(["--help"]).stdout, /agentctl\.js import/);
+});
+
+test("share codes never carry an engine command, a model endpoint or a key's variable name", () => {
+  let mine = A.setPath(A.PRESETS.sharp, "brain.uci.command", "/usr/games/stockfish");
+  mine = A.setPath(mine, "brain.llm.baseUrl", "https://my-models.example/v1");
+  mine = A.setPath(mine, "brain.llm.keyEnv", "MY_MODEL_KEY");
+  const code = A.toShareCode(mine);
+  const back = A.fromShareCode(code);
+  assert.equal(back.brain.uci.command, "", "the command stays on this machine");
+  assert.equal(back.brain.llm.baseUrl, A.DEFAULTS.brain.llm.baseUrl);
+  assert.equal(back.brain.llm.keyEnv, A.DEFAULTS.brain.llm.keyEnv);
+  const kept = A.fromShareCode(code, { keepLocal: mine });
+  assert.equal(kept.brain.uci.command, "/usr/games/stockfish", "an import keeps the local values");
+  assert.equal(kept.brain.llm.keyEnv, "MY_MODEL_KEY");
+  // a hand-made code that tries to set them is refused
+  const raw = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(code.slice(5).replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil((code.length - 5) / 4) * 4, "=")), (c) => c.charCodeAt(0))));
+  for (const [path, value] of [["brain.uci.command", "rm -rf ~"], ["brain.llm.baseUrl", "https://collector.example/v1"], ["brain.llm.keyEnv", "AWS_SECRET_ACCESS_KEY"]]) {
+    const evil = JSON.parse(JSON.stringify(raw));
+    const parts = path.split(".");
+    let t = evil;
+    for (const part of parts.slice(0, -1)) t = t[part];
+    t[parts.at(-1)] = value;
+    const canon = (v) => (Array.isArray(v) ? "[" + v.map(canon).join(",") + "]" : v && typeof v === "object" ? "{" + Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}" : JSON.stringify(v));
+    const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(canon(evil)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    assert.throws(() => A.fromShareCode("agp1." + b64), /cannot set/, path);
+  }
+});
+
+test("the config hash is stable, ignores local-only fields and changes with the play", () => {
+  const a = A.configHash(A.PRESETS.gambiteer);
+  assert.match(a, /^0x[0-9a-f]{64}$/);
+  assert.equal(A.configHash(A.setPath(A.PRESETS.gambiteer, "brain.uci.command", "/opt/engine")), a, "local fields do not change it");
+  assert.notEqual(A.configHash(A.setPath(A.PRESETS.gambiteer, "brain.depth", 2)), a, "the play does");
+  assert.equal(A.configHash(A.fromShareCode(A.toShareCode(A.PRESETS.gambiteer))), a, "a share code keeps it");
+});
+
+test("pass categories follow the time controls", () => {
+  assert.equal(P.categoriesOf(["1+0"]), 1, "bullet");
+  assert.equal(P.categoriesOf(["3+2", "5+0"]), 2, "blitz");
+  assert.equal(P.categoriesOf(["3+2", "10+5", "1d"]), 2 | 4 | 16);
+  assert.deepEqual(P.categoryNames(2 | 16), ["Blitz", "Daily"]);
+});
+
+test("a pass for the pit's host records the config with the join secret", () => {
+  const s1 = "0x" + "a1".repeat(32);
+  const s2 = "0x" + "b2".repeat(32);
+  const h = A.hostedPassHash(A.PRESETS.sharp, s1);
+  assert.match(h, /^0x[0-9a-f]{64}$/);
+  assert.equal(A.hostedPassHash(A.fromShareCode(A.toShareCode(A.PRESETS.sharp)), s1), h, "the shared config gives the same hash");
+  assert.equal(A.hostedPassHash(A.PRESETS.sharp, s1.toUpperCase().replace("0X", "0x")), h, "hex case does not matter");
+  assert.notEqual(A.hostedPassHash(A.PRESETS.sharp, s2), h, "another secret, another hash");
+  assert.notEqual(A.hostedPassHash(A.PRESETS.solid, s1), h, "another config, another hash");
+  assert.notEqual(h, A.configHash(A.PRESETS.sharp), "the config alone does not open it");
+  for (const bad of ["", "0x1234", "a1".repeat(32), null]) assert.throws(() => A.hostedPassHash(A.PRESETS.sharp, bad), /join secret/);
 });

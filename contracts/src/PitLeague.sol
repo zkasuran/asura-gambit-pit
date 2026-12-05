@@ -106,6 +106,19 @@ contract PitLeague {
         bool rated;
     }
 
+    /// @notice An Agent ID's standing permission for one agent key to sign game setups in its name:
+    ///         `games` more games, created no later than `expiresAt`, in the time categories set in
+    ///         `categories` (bit 0 bullet, 1 blitz, 2 rapid, 3 classical, 4 daily). Only the holder
+    ///         grants or ends it. A pass moves no funds: it lets the agent play, nothing else.
+    struct Pass {
+        address agent;
+        uint32 games; // games left
+        uint32 used; // games played under this pass
+        uint64 expiresAt; // a game created after this moment is refused
+        uint8 categories;
+        bytes32 config; // keccak256 of the agent config the pass was granted for
+    }
+
     /// @notice One leaderboard row.
     struct Row {
         uint256 tokenId;
@@ -131,6 +144,10 @@ contract PitLeague {
     mapping(bytes32 => uint8) internal _pairGames;
     mapping(uint256 => uint64) internal _lastArenaDay;
     mapping(bytes32 => uint8) internal _pairDay; // rated games counted per pair of Agent IDs per UTC day
+    mapping(uint256 => Pass) internal _passes;
+    /// @notice Agent ID -> agent key -> last moment a game created by that key can count. Kept for
+    ///         every key ever granted, so ending or replacing a pass never voids a game already played.
+    mapping(uint256 => mapping(address => uint64)) public agentUntil;
 
     uint64 public constant ARENA_MIN = 15 minutes;
     uint64 public constant ARENA_MAX = 7 days;
@@ -139,6 +156,8 @@ contract PitLeague {
     /// @notice Rated games between the same two Agent IDs that count per UTC day. Later games
     ///         that day leave no record, so a friend who keeps conceding cannot farm a rating.
     uint8 public constant PAIR_DAILY_CAP = 3;
+    uint32 public constant PASS_MAX_GAMES = 1000;
+    uint64 public constant PASS_MAX_TIME = 90 days;
 
     event Bound(address arena, address gambitBook);
     event PlayerJoined(uint256 indexed tokenId, string handle);
@@ -149,6 +168,9 @@ contract PitLeague {
     event ArenaJoined(uint64 indexed arenaId, uint256 indexed tokenId);
     event ArenaPoints(uint64 indexed arenaId, uint256 indexed tokenId, uint32 points, uint32 total);
     event PairCapReached(uint256 indexed white, uint256 indexed black, uint64 day);
+    event PassGranted(uint256 indexed tokenId, uint32 games, uint64 expiresAt, uint8 categories, bytes32 config);
+    event PassUsed(uint256 indexed tokenId, bytes32 indexed gameId, uint32 gamesLeft);
+    event PassEnded(uint256 indexed tokenId);
 
     error NotDeployer();
     error AlreadyBound();
@@ -162,6 +184,8 @@ contract PitLeague {
     error ArenaClosed();
     error AlreadyJoined();
     error OneArenaPerDay();
+    error BadPass();
+    error NoPass();
 
     constructor(IAgentId _agentId) {
         agentId = _agentId;
@@ -223,6 +247,82 @@ contract PitLeague {
         }
         _profiles[id].card = card;
         emit CardSet(id, card);
+    }
+
+    // ------------------------------------------------------------------ agent pass
+
+    /// @notice Let one agent key sign game setups for you, so your agent plays up to `games` games
+    ///         without asking you each time. Joins the pit too. A new grant replaces the old one.
+    function grantPass(address agent, uint32 games, uint64 expiresAt, uint8 categories, bytes32 config)
+        external
+        returns (uint256 id)
+    {
+        id = _register(msg.sender);
+        if (
+            agent == address(0) || agent == msg.sender || games == 0 || games > PASS_MAX_GAMES || categories == 0
+                || categories > 31 || expiresAt <= block.timestamp || expiresAt > block.timestamp + PASS_MAX_TIME
+        ) revert BadPass();
+        Pass storage p = _passes[id];
+        // a replaced agent keeps the games it created until now, and creates no more
+        if (p.agent != address(0) && p.agent != agent) _cutOff(id, p.agent);
+        agentUntil[id][agent] = expiresAt;
+        _passes[id] = Pass(agent, games, 0, expiresAt, categories, config);
+        emit PassGranted(id, games, expiresAt, categories, config);
+    }
+
+    /// @notice End your pass now. Games your agent created before this moment can still be settled,
+    ///         so no opponent loses a result it won.
+    function endPass() external {
+        uint256 id = tokenOf[msg.sender];
+        Pass storage p = _passes[id];
+        if (p.agent == address(0)) revert NoPass();
+        if (p.expiresAt >= block.timestamp) p.expiresAt = uint64(block.timestamp) - 1;
+        _cutOff(id, p.agent);
+        emit PassEnded(id);
+    }
+
+    /// @dev From now on the key creates no game that counts: only games created before this second.
+    function _cutOff(uint256 id, address agent) internal {
+        if (agentUntil[id][agent] >= block.timestamp) agentUntil[id][agent] = uint64(block.timestamp) - 1;
+    }
+
+    /// @notice The arena spends one game of a wallet's pass when a game its agent signed comes on-chain.
+    function usePass(
+        address wallet,
+        address signer,
+        uint8 mode,
+        uint32 baseSeconds,
+        uint32 incrementSeconds,
+        uint64 createdAt,
+        bytes32 gameId
+    ) external {
+        if (msg.sender != arena) revert NotBound();
+        uint256 id = tokenOf[wallet];
+        uint64 until = agentUntil[id][signer];
+        if (id == 0 || until == 0 || createdAt > until) revert NoPass();
+        Pass storage p = _passes[id];
+        // a game by an earlier agent, created before it was replaced or the pass ended, still counts:
+        // no opponent loses a result it won. The current agent spends one game of the pass, and a
+        // spent pass is a hard stop: the holder chose how many games run without asking them.
+        if (signer == p.agent) {
+            if (p.games == 0 || (p.categories >> categoryOf(mode, baseSeconds, incrementSeconds)) & 1 == 0) {
+                revert NoPass();
+            }
+            --p.games;
+            ++p.used;
+        }
+        emit PassUsed(id, gameId, p.games);
+    }
+
+    /// @notice The pass of an Agent ID. Holds the agent key, never a wallet.
+    function passOfId(uint256 id) public view returns (Pass memory) {
+        return _passes[id];
+    }
+
+    /// @notice The pass of a wallet. Agents and relays read it to check an opponent's setup before
+    ///         they play: the signer must be the agent, with games and time left.
+    function passOf(address wallet) external view returns (Pass memory) {
+        return _passes[tokenOf[wallet]];
     }
 
     // ------------------------------------------------------------------ time controls

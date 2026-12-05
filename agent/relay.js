@@ -22,10 +22,15 @@ import { randomBytes } from "node:crypto";
 import { Contract, Interface, JsonRpcProvider, NonceManager, Wallet } from "ethers";
 import { GameSession } from "../web/lib/session.js";
 import * as P from "../web/lib/protocol.js";
+import { selector } from "../web/lib/abi.js";
 import * as chess from "../web/lib/chess.js";
 import { review } from "./lib/review.js";
 import { BSC_ASSETS, LocalFacilitator, RemoteFacilitator, paymentRequired, withPayment } from "./lib/x402.js";
-import { ARENA_ABI } from "./lib/chain.js";
+import { ARENA_ABI, LEAGUE_ABI, passFrom } from "./lib/chain.js";
+import { HOSTED_BRAIN, createHost } from "./lib/host.js";
+import { createDesigner } from "./lib/designer.js";
+import { HOSTED_KINDS } from "./lib/notify.js";
+import { homedir } from "node:os";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8" };
@@ -80,6 +85,10 @@ export function createRelay(opts) {
   const relayerAddress = relayerWallet ? relayerWallet.address : null;
   const arenaIface = new Interface(ARENA_ABI);
   const arenaReader = provider ? new Contract(cfg.arena, ARENA_ABI, provider) : null;
+  const leagueReader = provider && cfg.league ? new Contract(cfg.league, LEAGUE_ABI, provider) : null;
+  // the relay settles every finished game itself and pays the gas, so nobody approves a settlement
+  const autoSettle = !!(relayer && opts.autoSettle !== false);
+  const settleBudget = { hour: 0, n: 0, max: opts.maxAutoSettlePerHour || 600 };
   const settleSelector = arenaIface.getFunction("settle").selector;
 
   const x = opts.x402 || {};
@@ -104,9 +113,21 @@ export function createRelay(opts) {
     for (const res of set) res.write(line);
   }
 
+  // Behind a reverse proxy (TRUST_PROXY=1) the client is the right-most X-Forwarded-For entry, the
+  // one the proxy added. The pit's own hosted agents carry a per-start token and share no IP limit.
+  const hostToken = randomBytes(16).toString("hex");
+  const fromHost = (req) => req.headers["x-pit-host"] === hostToken;
+  function clientIp(req) {
+    if (opts.trustProxy) {
+      const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((x) => x.trim()).filter(Boolean);
+      if (xff.length) return xff[xff.length - 1];
+    }
+    return req.socket.remoteAddress || "?";
+  }
+
   function subscribe(req, res, channel) {
-    const ip = req.socket.remoteAddress || "?";
-    if ((subs.get(channel)?.size || 0) >= MAX_SUBS_PER_CHANNEL || (subsByIp.get(ip) || 0) >= MAX_SUBS_PER_IP) {
+    const ip = fromHost(req) ? "host" : clientIp(req);
+    if ((subs.get(channel)?.size || 0) >= MAX_SUBS_PER_CHANNEL || (ip !== "host" && (subsByIp.get(ip) || 0) >= MAX_SUBS_PER_IP)) {
       return json(res, 429, { error: "too many live connections" });
     }
     subsByIp.set(ip, (subsByIp.get(ip) || 0) + 1);
@@ -134,7 +155,8 @@ export function createRelay(opts) {
   const publicSeeks = () => [...seeks.values()].map(({ token, ...s }) => s);
 
   function limited(req) {
-    const ip = req.socket.remoteAddress || "?";
+    if (fromHost(req)) return false;
+    const ip = clientIp(req);
     const minute = Math.floor(Date.now() / 60000);
     const k = ip + ":" + minute;
     const n = (hits.get(k) || 0) + 1;
@@ -216,17 +238,67 @@ export function createRelay(opts) {
 
   // ---------------------------------------------------------------- game messages
 
-  function postMessage(gameId, m) {
+  // ---------------------------------------------------------------- Agent pass
+
+  const passCache = new Map(); // wallet -> { at, pass }
+  async function passOfWallet(wallet) {
+    const k = wallet.toLowerCase();
+    const hit = passCache.get(k);
+    if (hit && Date.now() - hit.at < 5000) return hit.pass;
+    const pass = passFrom(await leagueReader.passOf(wallet));
+    passCache.set(k, { at: Date.now(), pass });
+    if (passCache.size > 5000) passCache.delete(passCache.keys().next().value);
+    return pass;
+  }
+
+  /// Games a wallet's agent is playing right now under its pass: they hold games of the pass, so
+  /// an agent never starts more games than its pass can settle and no opponent loses a won result.
+  function reservedFor(wallet, except) {
+    const w = wallet.toLowerCase();
+    let n = 0;
+    for (const r of games.values()) {
+      if (r === except || r.ended || !r.passSides || Date.now() - r.updatedAt > 86400000) continue;
+      for (const side of [0, 1]) if (r.passSides[side] && (side === 0 ? r.setup.white : r.setup.black).toLowerCase() === w) n++;
+    }
+    return n;
+  }
+
+  async function checkSetupSig(room, side, sig) {
+    const s = room.session;
+    const signer = s.setupSigner(sig);
+    const wallet = s.walletOf(side);
+    if (P.sameAddress(signer, wallet)) return { agent: null };
+    if (!leagueReader) throw bad("this relay cannot read Agent passes: sign the setup with the wallet", 422);
+    const pass = await passOfWallet(wallet);
+    if (!P.sameAddress(pass.agent, signer)) throw bad("the setup is signed by neither the wallet nor the agent of its pass", 422);
+    if (!P.passCovers(pass, signer, s.setup, reservedFor(wallet, room))) {
+      throw bad(`the Agent pass does not cover this game (${pass.games} games left, ${reservedFor(wallet, room)} running, ends ${new Date(pass.expiresAt * 1000).toISOString()})`, 422);
+    }
+    return { agent: pass.agent };
+  }
+
+  async function postMessage(gameId, m) {
     const room = games.get(gameId);
     if (!room) throw bad("game not found", 404);
     if (room.log.length >= MAX_LOG) throw bad("this game's message log is full", 429);
     const s = room.session;
+    let pass = null;
+    if (m.type === "setupSig") {
+      const side = Number(m.side);
+      if (side !== 0 && side !== 1) throw bad("side must be 0 or 1");
+      try {
+        pass = await checkSetupSig(room, side, String(m.sig || ""));
+      } catch (e) {
+        if (e.status) throw e;
+        throw bad(`${e.code || "Invalid"}: ${e.message}`, 422);
+      }
+    }
     let clean;
     try {
       if (m.type === "setupSig") {
         const side = Number(m.side);
-        if (side !== 0 && side !== 1) throw bad("side must be 0 or 1");
-        s.addSetupSignature(side, m.sig);
+        s.addSetupSignature(side, m.sig, pass);
+        if (pass.agent) (room.passSides = room.passSides || [false, false])[side] = true;
         clean = { type: "setupSig", side, sig: P.lowS(m.sig) };
       } else if (m.type === "move") {
         if (!s.started) throw bad("both setup signatures are needed first");
@@ -255,7 +327,10 @@ export function createRelay(opts) {
         }
         if (side === null) throw bad("result is not signed by a player");
         clean = { ...msg, side };
-        if (s.settleable) room.ended = { result: s.result.result, reason: s.result.reason };
+        if (s.settleable) {
+          room.ended = { result: s.result.result, reason: s.result.reason };
+          if (autoSettle) setTimeout(() => settleRoom(room).catch(() => {}), opts.autoSettleDelayMs ?? 1500);
+        }
       } else if (m.type === "offer") {
         const what = ["draw", "abort", "rematch", "decline"].includes(m.what) ? m.what : null;
         if (!what) throw bad("unknown offer");
@@ -405,6 +480,36 @@ export function createRelay(opts) {
     });
   }
 
+  /// Settle a finished game for its players and pay the gas. Anyone may send a finished game's
+  /// proof and the contract checks every signature, so this changes nothing but who pays. A game
+  /// that a player already settled is skipped.
+  async function settleRoom(room) {
+    if (room.settledTx || !room.session.settleable) return room.settledTx || null;
+    return withGameLock(room.gameId, async () => {
+      if (room.settledTx) return room.settledTx;
+      const hour = Math.floor(Date.now() / 3600000);
+      if (settleBudget.hour !== hour) Object.assign(settleBudget, { hour, n: 0 });
+      if (settleBudget.n >= settleBudget.max) return null;
+      const state = Number((await arenaReader.gameOf(room.gameId)).state);
+      if (state === 3) return null; // settled already
+      const data = room.session.settleCalldata();
+      try {
+        await provider.call({ to: cfg.arena, data, from: relayerAddress });
+      } catch {
+        return null; // the proof does not settle (yet): a player can still anchor or settle it
+      }
+      settleBudget.n += 1;
+      const tx = await relayer.sendTransaction({ to: cfg.arena, data, value: 0 });
+      await tx.wait();
+      room.settledTx = tx.hash;
+      const m = { type: "chain", what: "settled", tx: tx.hash, at: Date.now() };
+      room.log.push(m);
+      room.updatedAt = Date.now();
+      publish("game:" + room.gameId, m);
+      return tx.hash;
+    });
+  }
+
   /// Return a payment the relay received but could not serve, when the relay is the payee.
   async function refundPayment(payer, settlement, chosen) {
     if (!settlement || !settlement.success || !chosen || !relayer || !payer) return null;
@@ -538,7 +643,7 @@ export function createRelay(opts) {
       }
       if (limited(req)) return json(res, 429, { error: "slow down" });
 
-      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, chainRelay: !!relayer, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
+      if (p === "/api/config") return json(res, 200, { ...cfg, upstreamRpc: undefined, chainRelay: !!relayer, autoSettle, x402: { payTo, assets, prices, facilitator: facilitator ? x.facilitator || "local" : null } });
       if (p === "/api/health") return json(res, 200, { ok: true, games: games.size, seeks: seeks.size });
       if (p === "/api/events" && req.method === "GET") {
         const ch = String(url.searchParams.get("channel") || "lobby");
@@ -579,7 +684,7 @@ export function createRelay(opts) {
         if (!room) return json(res, 404, { error: "game not found" });
         return json(res, 200, { ...roomSummary(room), log: room.log });
       }
-      if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, postMessage(m[1], await body(req)));
+      if ((m = /^\/api\/games\/(0x[0-9a-f]{64})\/messages$/.exec(p)) && req.method === "POST") return json(res, 201, await postMessage(m[1], await body(req)));
       if (p === "/api/chain" && req.method === "POST") return json(res, 200, await relayChainCall(await body(req, 160 * 1024)));
       if (p === "/rpc" && req.method === "POST") {
         if (!upstreamRpc || upstreamRpc.startsWith("/")) return json(res, 503, { error: "no upstream rpc" });
@@ -591,6 +696,57 @@ export function createRelay(opts) {
       }
       if ((m = /^\/x402\/review\/(0x[0-9a-f]{64})$/.exec(p)) && req.method === "GET") return await serveReview(req, res, m[1]);
       if (p === "/x402/settle" && req.method === "POST") return await serveSettle(req, res);
+      // test chains only: dev wallets for names a tester claims with dev.js --names, so the
+      // whole path can be clicked through without a Binance wallet. Never on BNB Chain.
+      if (p === "/api/dev" && req.method === "GET") {
+        if (Number(cfg.chainId) === 56) return json(res, 404, { error: "not a test chain" });
+        return json(res, 200, { chainId: cfg.chainId, names: Object.keys(devWallets || {}) });
+      }
+      if (p === "/api/dev/execute" && req.method === "POST") {
+        if (!devWallets) return json(res, 404, { error: "not a test chain" });
+        const b = await body(req);
+        const w = devWallets[String(b.name || "").toLowerCase().replace(/\.ai$/, "")];
+        if (!w) return json(res, 404, { error: "no dev wallet for that name" });
+        const data = String(b.data || "");
+        const sel = data.slice(0, 10).toLowerCase();
+        if (!P.sameAddress(String(b.to || ""), cfg.league) || ![selector(P.SIG.grantPass), selector(P.SIG.endPass)].includes(sel)) return json(res, 400, { error: "a dev wallet only grants or ends an Agent pass" });
+        try {
+          const tx = await w.sendTransaction({ to: cfg.league, data });
+          await tx.wait();
+          return json(res, 200, { tx: tx.hash });
+        } catch (e) {
+          return json(res, 400, { error: e.shortMessage || e.message });
+        }
+      }
+      // AI agent design: three designs per Agent ID, kept under it
+      if (p === "/api/design" && req.method === "GET") return json(res, 200, { open: !!(designer && opts.design && opts.design.apiKey), perAgent: 3 });
+      if (p === "/api/design" && req.method === "POST") {
+        if (!designer) return json(res, 503, { error: "AI design is not open on this pit" });
+        const b = await body(req);
+        try {
+          return json(res, 200, await designer.design({ name: b.name, prompt: b.prompt, ip: clientIp(req) }));
+        } catch (e) {
+          return json(res, e.status || 400, { error: e.message });
+        }
+      }
+      if ((m = /^\/api\/design\/(\d{1,78})$/.exec(p)) && req.method === "GET") return json(res, 200, designer ? designer.designsOf(m[1]) : { open: false, perAgent: 3, left: 0, designs: [] });
+      // hosted agents: the pit plays for holders who grant their pass to the host's agent key
+      if (p === "/api/host" && req.method === "GET") {
+        if (!host) return json(res, 404, { error: "this relay hosts no agents" });
+        return json(res, 200, { agent: host.address, agents: host.count(), playing: host.playing(), max: opts.host.maxAgents || 60, brain: HOSTED_BRAIN, channels: HOSTED_KINDS });
+      }
+      if (p === "/api/host/join" && req.method === "POST") {
+        if (!host) return json(res, 404, { error: "this relay hosts no agents" });
+        const b = await body(req);
+        try {
+          // by wallet (agentctl host join) or by Agent ID (the join page on the holder's phone)
+          const tokenId = b.name ? BigInt(P.keccak256(new TextEncoder().encode(String(b.name).trim().toLowerCase().replace(/\.ai$/, "")))).toString() : b.tokenId;
+          return json(res, 200, await host.join({ wallet: b.wallet, tokenId, config: b.config, channels: b.channels, secret: b.secret }));
+        } catch (e) {
+          return json(res, e.status || 400, { error: e.message });
+        }
+      }
+      if ((m = /^\/api\/host\/agents\/(\d{1,78})$/.exec(p)) && req.method === "GET") return json(res, 200, host ? host.statusOf(m[1]) : { hosted: false });
       if (req.method === "GET") return await serveStatic(req, res, p);
       json(res, 404, { error: "not found" });
     } catch (e) {
@@ -599,15 +755,57 @@ export function createRelay(opts) {
     }
   });
 
+  let host = null;
+  const devWallets = opts.devWallets && Number(cfg.chainId) !== 56 && provider ? Object.fromEntries(Object.entries(opts.devWallets).map(([n, k]) => [n, new NonceManager(new Wallet(k, provider))])) : null;
+  // the designer reads the Agent ID contract to check that a name is a real Agent ID
+  const agentIdReader = provider && cfg.agentId ? new Contract(cfg.agentId, ["function ownerOf(uint256) view returns (address)"], provider) : null;
+  const designer = opts.design
+    ? createDesigner({
+        chainId: cfg.chainId,
+        ...opts.design,
+        stateDir: opts.design.stateDir || join(homedir(), ".asura-pit", "designs"),
+        ownerOf: opts.design.ownerOf || (async (id) => (agentIdReader ? await agentIdReader.ownerOf(BigInt(id)).catch(() => null) : null)),
+        log: opts.design.log || ((...m) => console.log("[design]", ...m)),
+      })
+    : null;
   return {
     server,
     games,
     seeks,
-    listen: (port = 8787, host = "127.0.0.1") => new Promise((r) => server.listen(port, host, () => r(server.address().port))),
+    get host() {
+      return host;
+    },
+    listen: (port = 8787, bind = "127.0.0.1") =>
+      new Promise((r) =>
+        server.listen(port, bind, () => {
+          const at = server.address().port;
+          // the hosted agents play through this relay like any other agent
+          if (opts.host && opts.host.agentKey && provider) {
+            host = createHost({
+              relayUrl: `http://127.0.0.1:${at}`,
+              relayHeaders: { "x-pit-host": hostToken },
+              cfg: { ...cfg, autoSettle },
+              provider,
+              agentKey: opts.host.agentKey,
+              stateDir: opts.host.stateDir || join(homedir(), ".asura-pit", "host"),
+              maxAgents: opts.host.maxAgents,
+              maxGames: opts.host.maxGames,
+              workers: opts.host.workers,
+              watchMs: opts.host.watchMs,
+              allowLocalChannels: opts.host.allowLocalChannels === true,
+              site: opts.host.site,
+              log: opts.host.log || ((...m) => console.log("[host]", ...m)),
+              gameLog: opts.host.gameLog,
+            });
+          }
+          r(at);
+        }),
+      ),
     close: () =>
       new Promise((r) => {
+        const done = host ? host.stop() : Promise.resolve();
         for (const set of subs.values()) for (const res of set) res.end();
-        server.close(() => r());
+        server.close(() => done.then(() => r(), () => r()));
       }),
   };
 }
@@ -625,6 +823,26 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const relay = createRelay({
     config,
     relayerKey: process.env.RELAYER_KEY,
+    trustProxy: process.env.TRUST_PROXY === "1",
+    design: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY
+      ? {
+          apiKey: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY,
+          baseUrl: process.env.DESIGN_BASE_URL,
+          model: process.env.DESIGN_MODEL,
+          stateDir: process.env.DESIGN_STATE,
+          dailyCap: process.env.DESIGN_DAILY_CAP ? Number(process.env.DESIGN_DAILY_CAP) : undefined,
+        }
+      : null,
+    host: process.env.HOST_AGENT_KEY
+      ? {
+          agentKey: process.env.HOST_AGENT_KEY,
+          stateDir: process.env.HOST_STATE,
+          site: process.env.SITE_URL,
+          maxAgents: Number(process.env.HOST_MAX_AGENTS || 60),
+          maxGames: process.env.HOST_MAX_GAMES ? Number(process.env.HOST_MAX_GAMES) : undefined,
+          workers: process.env.HOST_WORKERS ? Number(process.env.HOST_WORKERS) : undefined,
+        }
+      : null,
     x402: {
       payTo: process.env.X402_PAY_TO,
       facilitator: process.env.X402_FACILITATOR || "local",

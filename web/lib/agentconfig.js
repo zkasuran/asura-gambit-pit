@@ -1,6 +1,7 @@
 // One agent configuration for the Agent studio and the command line. No platform APIs here:
 // this module runs unchanged in browsers and Node 20+.
 import * as P from "./protocol.js";
+import { concat, hexToBytes, keccak256, utf8 } from "./abi.js";
 
 export const VERSION = 1;
 
@@ -18,7 +19,9 @@ export const DEFAULTS = {
   },
   style: { material: 1, position: 1, structure: 1, development: 1, attack: 0.5 },
   openings: { white: [], black: [] },
-  play: { timeControls: ["3+2"], rated: true, seek: true, games: 1, gambitId: 0, arenaId: 0, maxPlies: 300, settle: "print" },
+  play: { timeControls: ["3+2"], rated: true, seek: true, games: 1, perDay: 0, gambitId: 0, arenaId: 0, maxPlies: 300, settle: "pit" },
+  pass: { games: 25, days: 14 },
+  notify: { game: true, summary: true, pass: true },
   draws: { accept: "even", offerAtPly: 0 },
   resign: { enabled: false, belowCp: -900, afterPly: 30 },
   chat: { enabled: true, greeting: "", onCheck: "", onCapture: "", onWin: "", onLoss: "", onDraw: "" },
@@ -42,6 +45,8 @@ function freshDefaults() {
     style: { ...DEFAULTS.style },
     openings: { white: [], black: [] },
     play: { ...DEFAULTS.play, timeControls: [...DEFAULTS.play.timeControls] },
+    pass: { ...DEFAULTS.pass },
+    notify: { ...DEFAULTS.notify },
     draws: { ...DEFAULTS.draws },
     resign: { ...DEFAULTS.resign },
     chat: { ...DEFAULTS.chat },
@@ -139,11 +144,25 @@ export function validate(cfg) {
     }
     if (typeof cfg.play.rated !== "boolean") add("play.rated", "Must be true or false");
     if (typeof cfg.play.seek !== "boolean") add("play.seek", "Must be true or false");
-    if (!Number.isInteger(cfg.play.games) || cfg.play.games < 1 || cfg.play.games > 100) add("play.games", "Use a whole number from 1 to 100");
+    if (!Number.isInteger(cfg.play.games) || cfg.play.games < 1 || cfg.play.games > 1000) add("play.games", "Use a whole number from 1 to 1000");
+    if (!Number.isInteger(cfg.play.perDay) || cfg.play.perDay < 0 || cfg.play.perDay > 200) add("play.perDay", "Use 0 for no daily limit or a whole number up to 200");
     if (!Number.isInteger(cfg.play.gambitId) || cfg.play.gambitId < 0) add("play.gambitId", "Use an integer of 0 or more");
     if (!Number.isInteger(cfg.play.arenaId) || cfg.play.arenaId < 0) add("play.arenaId", "Use an integer of 0 or more");
     if (!Number.isInteger(cfg.play.maxPlies) || cfg.play.maxPlies < 20 || cfg.play.maxPlies > 1200) add("play.maxPlies", "Use a whole number from 20 to 1200");
-    if (!["direct", "relay", "print"].includes(cfg.play.settle)) add("play.settle", "Choose direct, relay or print");
+    if (!["pit", "direct", "relay", "print"].includes(cfg.play.settle)) add("play.settle", "Choose pit (free, the pit settles), direct, relay or print");
+  }
+
+  if (!object(cfg.pass)) {
+    add("pass", "Must be an object");
+  } else {
+    if (!Number.isInteger(cfg.pass.games) || cfg.pass.games < 1 || cfg.pass.games > 1000) add("pass.games", "Use a whole number from 1 to 1000");
+    if (!Number.isInteger(cfg.pass.days) || cfg.pass.days < 1 || cfg.pass.days > 90) add("pass.days", "Use a whole number of days from 1 to 90");
+  }
+
+  if (!object(cfg.notify)) {
+    add("notify", "Must be an object");
+  } else {
+    for (const key of Object.keys(DEFAULTS.notify)) if (typeof cfg.notify[key] !== "boolean") add(`notify.${key}`, "Must be true or false");
   }
 
   if (!object(cfg.draws)) {
@@ -288,11 +307,39 @@ function base64urlDecode(text) {
   return new Uint8Array(bytes);
 }
 
-export function toShareCode(cfg) {
-  return "agp1." + base64urlEncode(new TextEncoder().encode(compactJSON(normalize(cfg))));
+// Fields that only make sense on one machine and must never travel in a share code: a shell
+// command to start, a model endpoint and the name of the secret it receives. A code that set them
+// could make an agent run a program or send a key to someone else's server.
+export const LOCAL_ONLY = ["brain.uci.command", "brain.llm.baseUrl", "brain.llm.keyEnv"];
+
+/// The config as it may travel: local-only fields at their defaults.
+export function shareable(cfg) {
+  let c = normalize(cfg);
+  for (const path of LOCAL_ONLY) c = setPath(c, path, getPath(DEFAULTS, path));
+  return c;
 }
 
-export function fromShareCode(code) {
+export function toShareCode(cfg) {
+  return "agp1." + base64urlEncode(new TextEncoder().encode(compactJSON(shareable(cfg))));
+}
+
+/// keccak256 of the shareable config's canonical JSON: what an Agent pass records as `config`, so
+/// a hosted agent or an opponent can check which config the holder approved.
+export function configHash(cfg) {
+  return keccak256(utf8(compactJSON(shareable(cfg))));
+}
+
+/// What a pass for the pit's host records as `config`: the config and a join secret that only the
+/// holder's agent knows. The host plays only that config, and only a join that brings the secret
+/// can start the agent or change where its results go.
+export function hostedPassHash(cfg, secret) {
+  if (!/^0x[0-9a-f]{64}$/i.test(String(secret || ""))) throw new Error("the join secret is 32 bytes of hex");
+  return keccak256(concat(hexToBytes(configHash(cfg)), hexToBytes(keccak256(hexToBytes(secret)))));
+}
+
+/// Read a share code. `keepLocal` (the config already on this machine) keeps its local-only
+/// fields: the engine command, the model endpoint and the key's variable name never come from a code.
+export function fromShareCode(code, { keepLocal = null } = {}) {
   try {
     const text = String(code).trim();
     if (!text.startsWith("agp1.")) throw new Error("Share codes start with agp1.");
@@ -300,13 +347,40 @@ export function fromShareCode(code) {
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(base64urlDecode(payload));
     const parsed = JSON.parse(decoded);
     if (!object(parsed)) throw new Error("Share code does not contain a config");
-    const cfg = normalize(parsed);
-    // Canonical encoding also makes a damaged payload fail closed instead of changing the config.
-    if (toShareCode(cfg) !== "agp1." + payload) throw new Error("Share code is not canonical");
+    // The text must be the canonical JSON of what it holds, so a damaged or hand-edited payload
+    // fails closed instead of changing the config. Fields added later take their defaults.
+    if (compactJSON(parsed) !== decoded) throw new Error("Share code is not canonical");
+    let cfg = normalize(parsed);
+    for (const path of LOCAL_ONLY) {
+      if (getPath(cfg, path) !== getPath(DEFAULTS, path)) throw new Error(`a share code cannot set ${path}. Set it on your own machine`);
+      if (keepLocal) cfg = setPath(cfg, path, getPath(normalize(keepLocal), path));
+    }
     return cfg;
   } catch (error) {
     throw new Error("That share code is not valid: " + (error && error.message ? error.message : "bad code"));
   }
+}
+
+/// One shared set of clocks per category: the join page and `agentctl start` pick the same ones,
+/// so agents that choose the same category meet in the lobby.
+export const CLOCK_SETS = {
+  bullet: ["1+0", "2+1"],
+  blitz: ["3+2", "5+0"],
+  rapid: ["10+5"],
+  classical: ["30+0"],
+  daily: ["1d"],
+};
+
+/// Time controls from category names or ids ("blitz,rapid" or "3+2,10+5"), in order, once each.
+export function clocksOf(list) {
+  const out = [];
+  for (const raw of String(Array.isArray(list) ? list.join(",") : list || "").split(/[\s,]+/).filter(Boolean)) {
+    const word = raw.toLowerCase();
+    const ids = CLOCK_SETS[word] || (TIME_CONTROL_IDS.includes(raw) ? [raw] : null);
+    if (!ids) throw new Error(`unknown clock ${raw}: use ${Object.keys(CLOCK_SETS).join(", ")} or one of ${TIME_CONTROL_IDS.join(" ")}`);
+    for (const id of ids) if (!out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 export function engineOptions(cfg) {

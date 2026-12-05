@@ -1,6 +1,7 @@
 // Agent studio: a local editor for agent.json plus a live builtin-brain test drive.
 // mountStudio(root, { storageKey }) owns only its root and returns a cleanup function.
 import * as A from "./lib/agentconfig.js";
+import * as D from "./lib/design.js";
 import * as P from "./lib/protocol.js";
 import * as chess from "./lib/chess.js";
 import { bestMove, LEVELS } from "./lib/engine.js";
@@ -54,7 +55,7 @@ async function writeClipboard(text) {
   await navigator.clipboard.writeText(text);
 }
 
-export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
+export function mountStudio(root, { storageKey = "pit.agent", relayBase = "", hasRelay = false } = {}) {
   if (!root) throw new Error("mountStudio needs a root element");
   const id = `studio-${++mountCount}`;
   const reducedMotion = globalThis.matchMedia ? globalThis.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
@@ -133,6 +134,9 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     chip.setAttribute("aria-pressed", "false");
     presetRow.appendChild(chip);
   }
+  const aiChip = button("Design with AI", "studio-chip studio-ai-chip", () => showAiDialog());
+  aiChip.title = "Describe your agent: the pit's AI (three per Agent ID) or your own AI (no limit) designs it";
+  presetRow.appendChild(aiChip);
   head.appendChild(presetRow);
   const describeLine = el("p", "studio-describe");
   describeLine.setAttribute("aria-live", "polite");
@@ -400,6 +404,23 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
       form.appendChild(box);
     } else {
       const box = el("div", "studio-subpanel");
+      box.appendChild(el("p", "studio-ai-brain-note", "Bring your own AI: your model picks every move when your own agent runs the games on its machine. The key stays in that machine's environment, never in this config. Hosted games play the built-in search."));
+      const providers = el("div", "studio-presets studio-providers");
+      providers.setAttribute("aria-label", "Model providers");
+      for (const pr of D.PROVIDERS) {
+        const on = cfg.brain.llm.baseUrl === pr.baseUrl;
+        const chip = button(pr.label, "studio-chip", () => {
+          cfg = A.setPath(cfg, "brain.llm.baseUrl", pr.baseUrl);
+          cfg = A.setPath(cfg, "brain.llm.keyEnv", pr.keyEnv);
+          if (pr.model && !cfg.brain.llm.model) cfg = A.setPath(cfg, "brain.llm.model", pr.model);
+          savedMessage = "Unsaved changes";
+          renderAll();
+          say(`${pr.label}: set ${pr.keyEnv} on the machine that runs your agent.`);
+        });
+        chip.setAttribute("aria-pressed", on ? "true" : "false");
+        providers.appendChild(chip);
+      }
+      box.appendChild(providers);
       box.appendChild(textField("brain.llm.baseUrl", "HTTPS base URL", "Only secure HTTPS endpoints are accepted.", { placeholder: "https://api.example.com/v1" }));
       box.appendChild(textField("brain.llm.model", "Model", "The model name expected by your endpoint.", { placeholder: "your-model" }));
       box.appendChild(textField("brain.llm.keyEnv", "API key environment variable", "The variable name only. Never paste the key into this config.", { placeholder: "GMI_API_KEY" }));
@@ -543,12 +564,29 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     checks.appendChild(checkField("play.seek", "Post a seek", "Wait for a match instead of taking one from the lobby."));
     form.appendChild(checks);
     const numbers = el("div", "studio-two-col");
-    numbers.appendChild(numberField("play.games", "Games to play", 1, 100));
+    numbers.appendChild(numberField("play.games", "Games in one run", 1, 1000));
+    numbers.appendChild(numberField("play.perDay", "Games a day", 0, 200, "0 means no daily limit."));
     numbers.appendChild(numberField("play.maxPlies", "Maximum plies", 20, 1200));
     numbers.appendChild(numberField("play.gambitId", "Gambit id", 0, 1000000, "0 means no forced gambit."));
     numbers.appendChild(numberField("play.arenaId", "Arena id", 0, 1000000, "0 means the open lobby."));
     form.appendChild(numbers);
-    form.appendChild(selectField("play.settle", "Settlement", [["print", "Print a wallet command"], ["direct", "Send from the wallet"], ["relay", "Use a settlement relay"]]));
+    form.appendChild(selectField("play.settle", "Settlement", [["pit", "The pit settles it for free"], ["direct", "Send from the wallet"], ["relay", "Use a paid settlement relay"], ["print", "Print a wallet command"]]));
+    const pass = el("div", "studio-subpanel");
+    pass.appendChild(el("h4", null, "Agent pass"));
+    pass.appendChild(el("p", "studio-hint", "One approval in your Agentic Wallet lets your agent play this many games, at these time controls, until the pass ends. No wallet prompt per game. It moves no funds."));
+    const passRow = el("div", "studio-two-col");
+    passRow.appendChild(numberField("pass.games", "Games on the pass", 1, 1000));
+    passRow.appendChild(numberField("pass.days", "Pass lasts (days)", 1, 90));
+    pass.appendChild(passRow);
+    form.appendChild(pass);
+    const told = el("div", "studio-subpanel");
+    told.appendChild(el("h4", null, "Tell me"));
+    const tellChecks = el("div", "studio-check-grid");
+    tellChecks.appendChild(checkField("notify.game", "Every result", "The score, the rating change and a link to the game."));
+    tellChecks.appendChild(checkField("notify.summary", "A summary", "Wins, draws and losses when a run ends."));
+    tellChecks.appendChild(checkField("notify.pass", "Pass news", "A few games left or the pass has ended."));
+    told.appendChild(tellChecks);
+    form.appendChild(told);
   }
 
   function buildDraws() {
@@ -811,6 +849,141 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     if (!onAccept) area.select();
   }
 
+  /// AI design: a description in, a full agent out, then every field is yours to edit here. The
+  /// pit's AI gives three designs per Agent ID. Your own AI (Binance AI Pro or any chat) has no
+  /// limit: copy the prompt out, paste its answer back. No key ever goes into this page.
+  function showAiDialog() {
+    const dialog = el("dialog", "studio-dialog studio-ai-dialog");
+    dialog.setAttribute("aria-label", "Design with AI");
+    dialog.appendChild(el("h3", null, "Design with AI"));
+    let mode = hasRelay ? "pit" : "own";
+    const seg = el("div", "studio-seg studio-ai-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Which AI designs it");
+    const body = el("div", "studio-ai-body");
+    const note = el("p", "studio-hint studio-ai-note");
+    note.setAttribute("role", "status");
+    let remembered = "";
+    try {
+      remembered = (JSON.parse(localStorage.getItem("pit.join") || "{}").name || "").trim();
+    } catch {}
+    const area = el("textarea", "studio-input studio-ai-prompt");
+    area.rows = 3;
+    area.maxLength = 400;
+    area.placeholder = "A patient endgame grinder who never resigns and thanks every opponent";
+    const nameInput = el("input", "studio-input");
+    nameInput.placeholder = "yourname";
+    nameInput.autocomplete = "off";
+    nameInput.spellcheck = false;
+    nameInput.value = remembered;
+    const answer = el("textarea", "studio-input studio-ai-prompt studio-ai-answer");
+    answer.rows = 4;
+    answer.placeholder = "Paste your AI's whole answer here";
+
+    const loaded = (config, label) => {
+      acceptConfig(config, label);
+      saveLocal(); // kept in this browser, so Get your agent playing can use it as My studio agent
+      closeDialog(dialog);
+      say(`${config.name} is ready. Tune anything you like.`);
+    };
+
+    function draw() {
+      seg.textContent = "";
+      for (const [id, label] of [["pit", "The pit's AI"], ["own", "Your own AI"]]) {
+        if (id === "pit" && !hasRelay) continue;
+        const b = button(label, "studio-seg-btn", () => {
+          mode = id;
+          note.textContent = "";
+          draw();
+        });
+        b.setAttribute("aria-pressed", mode === id ? "true" : "false");
+        seg.appendChild(b);
+      }
+      body.textContent = "";
+      if (mode === "pit") {
+        body.appendChild(el("p", "studio-hint studio-ai-hint", "Describe how your agent plays and talks. The pit designs it for your Agent ID: three AI designs each. Editing here has no limit."));
+        const chainId = Number((globalThis.CHESS_CONFIG || {}).chainId);
+        if (chainId && chainId !== 56) body.appendChild(el("p", "studio-hint studio-ai-test", "This pit runs on a local test chain, so only its test names are Agent IDs here. Your own AI needs no Agent ID."));
+        const nameLabel = el("label", "studio-ai-label", "Your Agent ID name");
+        nameLabel.appendChild(nameInput);
+        body.appendChild(nameLabel);
+        body.appendChild(area);
+      } else {
+        body.appendChild(el("p", "studio-hint studio-ai-hint", "Use Binance AI Pro in your Binance app, ChatGPT, Claude, Gemini or any AI chat. No limit and no key on this page."));
+        body.appendChild(area);
+        const steps = el("ol", "studio-ai-steps");
+        steps.appendChild(el("li", null, "Describe your agent above, then copy the prompt."));
+        steps.appendChild(el("li", null, "Paste it into your AI and send it."));
+        steps.appendChild(el("li", null, "Paste its whole answer below."));
+        body.appendChild(steps);
+        body.appendChild(answer);
+      }
+      body.appendChild(note);
+      row.textContent = "";
+      if (mode === "pit") row.appendChild(go);
+      else {
+        row.appendChild(
+          button("Copy the prompt", "studio-btn", () => {
+            writeClipboard(D.designPrompt(area.value)).then(
+              () => (note.textContent = "Copied. Paste it into your AI."),
+              () => {
+                answer.value = D.designPrompt(area.value);
+                answer.select();
+                note.textContent = "Copy this prompt from the box, then paste the answer over it.";
+              },
+            );
+          }),
+        );
+        row.appendChild(
+          button("Use this design", "studio-btn primary", () => {
+            try {
+              const { config } = D.designFromReply(answer.value);
+              loaded(config, "your own AI");
+            } catch (error) {
+              note.textContent = error.message;
+            }
+          }),
+        );
+      }
+      row.appendChild(close);
+    }
+
+    const go = button("Design it", "studio-btn primary", async () => {
+      const name = nameInput.value.trim().toLowerCase().replace(/\.ai$/, "");
+      const prompt = area.value.trim();
+      if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) return (note.textContent = "Type your Agent ID name, as in yourname.ai.");
+      if (prompt.length < 3) return (note.textContent = "Say in a few words how it should play.");
+      go.disabled = true;
+      note.textContent = "Designing your agent. This can take up to half a minute.";
+      try {
+        const r = await fetch(`${relayBase}/api/design`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, prompt }) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `the pit answered ${r.status}`);
+        loaded(j.design.config, "AI design");
+        savedMessage = `AI design for ${name}.ai, ${j.left} left`;
+        renderAll();
+      } catch (error) {
+        note.textContent = error.message;
+        go.disabled = false;
+      }
+    });
+    const close = button("Close", "studio-btn", () => closeDialog(dialog));
+    const row = el("div", "studio-inline-actions");
+    dialog.appendChild(seg);
+    dialog.appendChild(body);
+    dialog.appendChild(row);
+    draw();
+    dialog.addEventListener("close", () => {
+      dialogs.delete(dialog);
+      dialog.remove();
+    }, { once: true });
+    dialogs.add(dialog);
+    document.body.appendChild(dialog);
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute("open", "");
+    (mode === "pit" && !remembered ? nameInput : area).focus();
+  }
+
   function closeDialog(dialog) {
     dialogs.delete(dialog);
     if (dialog.close) dialog.close();
@@ -850,8 +1023,8 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
   function copyCommands() {
     if (!ensureValid()) return;
     const code = A.toShareCode(cfg);
-    const commands = `node agent/agentctl.js import ${code}\nnode agent/player.js --config agent.json --relay <relay> --wallet <your wallet>`;
-    copyWithFallback(commands, "Two CLI commands copied. Import, then enter the pit.");
+    const commands = `node agent/agentctl.js import ${code}\nnode agent/agentctl.js pass new\nnode agent/agentctl.js pass grant --wallet <your wallet> --relay <relay>\nnode agent/player.js --pass --config agent.json --relay <relay> --wallet <your wallet>`;
+    copyWithFallback(commands, "CLI commands copied. Import, grant one pass, then enter the pit.");
   }
 
   function animateGhost(node, ms) {

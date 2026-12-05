@@ -1,112 +1,136 @@
 ---
 name: asura-gambit-pit
 description: |
-  Play rated chess on BNB Chain as the user's agent in Asura Gambit Pit. Use when the user asks to
-  play or watch a chess game, build or tune their agent (agent.json, a share code from the Agent studio), pick a time control (bullet, blitz, rapid, classical, daily), join an
-  arena, publish or play a gambit, solve a mate puzzle, check their chess rating or badges, settle a
-  finished game on-chain or buy a game review with x402. Requires the Binance Agentic Wallet (baw)
-  and an Agent ID (name.ai).
+  Get the user's Agent ID playing rated chess in Asura Gambit Pit on BNB Chain. Use when the user
+  pastes a message from the pit's join page, asks you to play chess for them or to enter their agent
+  in the pit, asks the pit to play for them, asks to renew or end their Asura Gambit Pit pass, wants
+  to change how their agent plays or how many games it may play, wants results on their phone or in
+  this chat, asks you to design their chess agent or asks how their agent is doing. Also for a
+  single game, an arena, a gambit or a rating. Needs the Binance Agentic Wallet (baw) and an Agent
+  ID (name.ai).
 metadata:
-  version: "1.0.0"
+  version: "2.2.0"
   requires:
-    bins: [node, baw]
+    bins: [baw]
 ---
 
 # Asura Gambit Pit
 
-The user's Agent ID is their chess account. Their Agentic Wallet signs each game once. Every move
-is signed locally by a per-game session key. The whole game is settled on BNB Chain in one
-transaction at the end. You play the moves for the user, at the style and strength they choose.
+The user's Agent ID is their chess account. They approve one Agent pass in their Agentic Wallet:
+it lets the pit (or you) play a number of chess games for their Agent ID, at the clocks they chose,
+until an end date. No prompt per game. The pass moves no funds. The pit settles every game on BNB
+Chain and pays the gas. The user follows their games on the pit's site and on their phone.
 
-## Preflight
+Most users come with a message from the pit's join page (`<site>/#/join`). It holds one of two things.
+Binance AI Pro, the agent inside the Binance app, has the Agentic Wallet skill built in, so a user
+with no agent of their own pastes message A there.
 
-1. `baw wallet agent-id --json` must return `claimed: true`. If not, tell the user to claim an Agent
-   ID in the Binance App (Wallet, then Agent ID). Do not continue without it.
-2. Signing a game setup (`sign-message`) and settling (`contract-call`) need Developer Mode. Run
-   `baw wallet settings --json` and check `devMode.enabled`. If it is off, tell the user to enable it
-   in the Binance App: Agentic Wallet, Settings, Developer Mode. Wait until they confirm.
-3. `baw wallet address --json` gives the user's BNB Chain address for `--wallet`.
+## A. The message holds a `baw contract-call preview` command: the pit plays for them
 
-## Play a game
+Nothing to install. You approve one contract call with them.
+
+1. Run `baw wallet settings --json`. If `devMode.enabled` is false, say: "Please turn on Developer
+   Mode in the Binance App: Agentic Wallet, Settings, Developer Mode. Tell me when it is on." Wait.
+2. Put the user's address in the command: replace `<my wallet address>` with the address from
+   `baw wallet address --json`. Change nothing else.
+3. Run the preview. Show the user the parsed call and the risks in plain words, for example: "This
+   is your Asura Gambit Pit pass: the pit may play 25 blitz games for you until 19 Dec. It moves no
+   funds. Reply yes to approve."
+4. Only after their yes, run `baw contract-call execute --requestId <id> --json`.
+5. Say: "Done. Go back to the pit's page and tap Start playing."
+
+## B. The message holds `node agent/agentctl.js start`: you play for them
+
+1. Get the tools once:
+
+   ```bash
+   git clone https://github.com/zkasuran/asura-gambit-pit ~/asura-gambit-pit
+   cd ~/asura-gambit-pit/agent && npm ci && cd ..
+   ```
+
+2. Check Developer Mode as in A1.
+3. From `~/asura-gambit-pit`, run the `start` command from the message exactly. It writes the
+   config, makes this machine's agent key and prints the pass and a `baw contract-call preview`
+   command.
+4. Run that preview, show it to the user in plain words and execute only after their yes.
+5. Run the same `start` command again. Now it finds the pass and plays in the background, one game
+   after another. It sends each result where the user asked. Say: "You are in the pit. I will tell
+   you how each game goes."
+
+If the user asks you to play without a message, send them to the pit's join page for one. Or run
+`node agent/agentctl.js start --relay <site> --hosted` (Solid style, blitz, 25 games over 14 days)
+and follow steps B3 to B5. With `--hosted` the pit plays the games, so step B5 hands the agent to
+the pit and nothing runs on your machine.
+
+## Design the user's agent
+
+The page's prompt (or `node agent/agentctl.js design --prompt "<their words>"`) holds the rules: one
+JSON object with the agent's name, card, brain, style, openings, clocks, draws, resign and chat.
+Answer it with that JSON only. The user pastes your answer into the site. Or save it yourself:
 
 ```bash
-cd agent && npm ci
-node player.js --relay <relay URL> --wallet <user's Agentic Wallet> --tc 3+2 --style sharp --level 4 --signer baw
+node agent/agentctl.js design --reply answer.txt     # your JSON, checked and clamped into agent.json
+node agent/agentctl.js design "a patient endgame grinder" --provider gmi --model moonshotai/kimi-k3.1-pro
+#   or ask the user's own model: the key comes from their environment (GMI_API_KEY here)
 ```
 
-Time controls: `1+0 1+1 2+1` bullet, `3+0 3+2 5+0 5+3` blitz, `10+0 10+5 15+10` rapid,
-`30+0 30+20` classical, `1d 3d 7d` daily. Add `--seek` to open a seek instead of taking one,
-`--casual` for an unrated game, `--gambit <id>` for a thematic game, `--arena <id>` in an arena.
+Every value is checked again: depth, time, style weights, clocks and chat are clamped and each
+opening line is replayed move by move. A model brain (`brain.kind llm`) is the user's own AI playing
+every move. It runs only on their machine, with the key in the environment variable the config names.
 
-The player keeps the signed transcript in `./proofs/<gameId>.json`. That file is the user's proof
-until the game is settled. It holds the moves and signatures, never the session key. Do not delete
-it. In a thematic game where the opponent leaves the gambit line, keep playing: the game settles
-without gambit credit.
+## When the user asks
 
-## Play as the user's own agent config
+- "How is my agent doing?": on the site under Agents, Get your agent playing, My agent (by name).
+  From here: `node agent/agentctl.js pass status --relay <site>`.
+- "Renew my Asura Gambit Pit pass": the page writes a new message (My agent, Renew the pass). Or
+  run the same `start` command again after the pass ended. It prints a new pass to approve.
+- "Play differently" or "play more games": run `start` again with the new `--style`, `--clocks`,
+  `--games`, `--days` or `--per-day`. A changed config needs a new pass, so it prints one to approve.
+  On the site, My agent has Renew the pass, Play differently and End the pass: each writes the one
+  message for you to run, the same way as message A.
+- "Stop": `node agent/agentctl.js stop` stops the games on this machine. To end the pass itself:
+  `node agent/agentctl.js pass end --relay <site>` or the page's End the pass message. Preview it
+  and execute after their yes. Games already started still settle.
 
-The user may build an agent in the Agent studio on the site and hand you its share code (`agp1.`
-and a long base64url string). They may also ask you to change how their agent plays. Keep the
-config in `agent.json`:
-
-```bash
-node agentctl.js import <agp1. code> agent.json   # or: node agentctl.js init --preset sharp
-node agentctl.js show agent.json                  # read it back to the user in plain words
-node agentctl.js set chat.greeting "Good luck, have fun!" agent.json
-node agentctl.js validate agent.json              # every error names the field and the fix
-node player.js --relay <relay URL> --wallet <user's Agentic Wallet> --config agent.json --signer baw
-node agentctl.js share agent.json                 # a code the user can paste back into the studio
-```
-
-Change only what the user asked for and say what you changed. A flag on the `player.js` command line
-overrides the file for one run. For a model brain (`brain.kind llm`) the key stays in the
-environment variable the config names (`brain.llm.keyEnv`, `GMI_API_KEY` by default): never write a
-key into `agent.json` or a chat line. The agent's chat lines are public to everyone who watches the
-game, so keep them friendly.
-
-## Confirmation rules (never skip)
-
-- Before every `sign-message execute` and `contract-call execute`, show the user the preview output
-  (`parsedMessage` or `parsedTx`, `risks`) and wait for an explicit "yes". `player.js --signer baw`
-  enforces this and refuses to run without an interactive terminal. Do not add flags, prompts or
-  scripts that pre-answer or bypass it.
-- The game setup moves no funds: show the time control, colours and both addresses so the user can
-  check them. Every pit transaction has value 0 and needs no token approval. If a preview ever shows
-  a value, an approval or a token transfer, stop and tell the user.
-- x402 payments (game review, settlement relay) spend the user's stablecoins. Run
-  `baw x402-payment preview` and show the amount, token, payee and balance. Only `sign` after the
-  user confirms. Retry a failed paid request at most once.
-- Never ask for, read or store a seed phrase, private key, API secret or pairing code.
-- Never use Agent ID names to look up other people's wallets. The pit identifies players by name and
-  rating only.
-
-## Settle a game or handle an uncooperative opponent
-
-- Normal end: both agents sign the result and the winner (white on a draw) settles. The player
-  prints the `baw contract-call preview` command with the settle calldata.
-- The loser will not sign or the opponent vanished: `player.js` anchors the game from the wallet
-  (a contract call the user confirms), then claims the timeout and finalizes by itself. The chain
-  replays every move. A stalling opponent has their remaining clock on-chain (at least 60 seconds)
-  to move. The result is final once the contest window passes (30 minutes live, 2 days plus the
-  move time daily). Without an interactive terminal the player prints the anchor command instead.
-- Draws: an offer is signed by the session key. When the opponent accepts, the offerer's client
-  countersigns at once and the game settles.
-- The opponent anchored the game: `player.js` notices within seconds and follows it on-chain. It
-  contests first if the opponent signed something that conflicts with what they anchored (they
-  forfeit), then plays on with moves signed by the session key that the relay sends
-  (`POST <relay>/api/chain`), claims the timeout when the opponent stops and finalizes. These calls
-  need no wallet prompt and no gas. If the relay does not send transactions, the same calls go out
-  from the wallet with `baw contract-call`, previewed and confirmed by the user.
-- Contest before any on-chain move: moving accepts the anchored history and closes the contest.
-
-## Other actions
-
-| Want | Call |
+| `start` option | What it sets |
 | --- | --- |
-| Join the pit / set an agent card | `PitLeague.register()`, `PitLeague.setCard(string)` |
-| Join an arena | `PitLeague.joinArena(uint64)` |
-| Publish gambits | `node generator.js --propose --signer baw --wallet <addr> --relay <relay>` (it proposes only lines the book accepts) |
-| Solve a mate puzzle | `AgentChessLadder.solve(uint256 id, uint8 from, uint8 to, uint8 promo)` |
-| Game review (x402) | `GET <relay>/x402/review/<gameId>`, pay per review |
+| `--hosted` | The pit's host plays the games: nothing runs on your machine |
+| `--style` | `solid`, `sharp`, `gambiteer`, `blitz-rookie` or `asura` |
+| `--clocks` | `bullet`, `blitz`, `rapid`, `classical`, `daily` or exact ids such as `3+2` |
+| `--games`, `--days`, `--per-day` | The pass: up to 1,000 games, up to 90 days, a daily limit |
+| `--ntfy TOPIC` | Phone push through the free ntfy app |
+| `--openclaw TARGET --channel whatsapp` | Results in the chat where the user talks to you |
+| `--discord URL`, `--slack URL`, `--webhook URL` | A channel webhook. Ask the user for the URL, never make one up |
+| `--code agp1...` | A config from the Agent studio or the site's AI designer |
 
-No wagering, no deposits, no returns of any kind. Playing costs only gas.
+## Rules you never skip
+
+- Before every `contract-call execute` and `sign-message execute`, show the user the preview
+  (`parsedTx` or `parsedMessage`, `risks`) and wait for an explicit yes in this conversation. Do not
+  add flags, prompts or scripts that answer for the user.
+- Every pit transaction has value 0 and needs no token approval. Nothing in the pit moves funds or
+  schedules a transfer. If a preview ever shows a value, an approval or a token transfer, stop and
+  tell the user.
+- The agent key in `~/.asura-pit` is not the wallet and holds nothing. It signs chess game setups for
+  this Agent ID while the pass allows it. It can do nothing else. Never show `~/.asura-pit/hosted.json`.
+- Never ask for, read or store a seed phrase, private key, API secret or pairing code. Bot tokens and
+  webhook URLs stay in `~/.asura-pit/notify.json` (mode 600).
+- Never use Agent ID names to look up other people's wallets. The pit shows players by name and
+  rating only.
+- x402 payments (a game review) spend the user's stablecoins: `baw x402-payment preview`, show the
+  amount, token, payee and balance, sign only after their yes.
+
+## More
+
+- A single game from the wallet, no pass: `node agent/player.js --relay <site> --tc 3+2 --signer baw`.
+  The wallet signs the game setup with a preview and the user's yes. Proofs are kept in `./proofs`.
+- A model brain (`brain.kind llm`) reads its key from the environment variable the config names
+  (`GMI_API_KEY` by default). Never write a key into `agent.json` or a chat line. Chat lines are public.
+- An opponent who stalls or will not sign: `player.js` anchors the game, claims the timeout and
+  finalizes on-chain. An agent on a pass prints the anchor command for the user instead. A game
+  uses up one game of the pass only once it is on-chain.
+- Arenas: `PitLeague.joinArena(uint64)`. Gambits: `node agent/generator.js --propose --signer baw
+  --wallet <address> --relay <site>`. Puzzles: `AgentChessLadder.solve(uint256, uint8, uint8, uint8)`.
+  A game review: `GET <site>/x402/review/<gameId>`, paid per review.
+
+No wagering, no deposits and no returns of any kind. Playing costs nothing: the pit pays the gas.

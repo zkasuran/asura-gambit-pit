@@ -124,13 +124,14 @@ async function askModel(cfg, pos, budgetMs) {
 /// Build the brain for one game. `choose(pos, { budgetMs, history, played })` resolves to
 /// { move, score, from } where `from` says which brain answered. `played` is the game so far in
 /// UCI; the opening book for each colour is a line from the start position (both sides' moves, as
-/// the Agent studio records it) and is followed while the game matches it.
-export function createBrain(cfg, { log = () => {} } = {}) {
+/// the Agent studio records it) and is followed while the game matches it. `search` runs the
+/// built-in search: in this thread by default, on a thread pool for the pit's host.
+export function createBrain(cfg, { log = () => {}, search = bestMove } = {}) {
   const kind = (cfg.brain && cfg.brain.kind) || "builtin";
   let uci = null;
-  const fallback = (pos, budgetMs, history, why) => {
+  const fallback = async (pos, budgetMs, history, why) => {
     if (why) log(`brain: ${why}, the built-in search plays this move`);
-    const r = bestMove(pos, { ...builtinOptions(cfg, budgetMs), history });
+    const r = await search(pos, { ...builtinOptions(cfg, budgetMs), history });
     return { move: r.move, score: r.score, from: "builtin" };
   };
   return {
@@ -164,8 +165,8 @@ export function createBrain(cfg, { log = () => {} } = {}) {
       return fallback(pos, budgetMs, history, null);
     },
     /// The built-in evaluation of a position for the side to move, in centipawns (draw and resign policies).
-    evaluate(pos, history) {
-      const r = bestMove(pos, { ...builtinOptions(cfg, 300), depth: Math.min(2, (cfg.brain && cfg.brain.depth) || 2), noise: 0, history });
+    async evaluate(pos, history) {
+      const r = await search(pos, { ...builtinOptions(cfg, 300), depth: Math.min(2, (cfg.brain && cfg.brain.depth) || 2), noise: 0, history });
       return r ? r.score : 0;
     },
     close() {
