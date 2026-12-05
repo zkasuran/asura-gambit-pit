@@ -64,6 +64,15 @@ export async function profileByName(name) {
   return { tokenId: id, joinedAt: Number(p[0]), games: Number(p[1]), wins: Number(p[2]), badges: Number(p[3]), streak: Number(p[4]), bestStreak: Number(p[5]), handle: p[8], card: p[9], standings: s.map(standing) };
 }
 
+/// The Agent pass of an Agent ID, by its name: the agent key it names (never a wallet), games left,
+/// games played, the end date, the time categories and the approved config's hash.
+export async function passOfName(name) {
+  const id = tokenIdOfName(name);
+  const [p] = await call(CFG.league, "passOfId(uint256)", [id], ["tuple(address,uint32,uint32,uint64,uint8,bytes32)"]);
+  const none = /^0x0{40}$/i.test(p[0]);
+  return { tokenId: id, active: !none, agent: p[0], games: Number(p[1]), used: Number(p[2]), expiresAt: Number(p[3]), categories: Number(p[4]), config: p[5] };
+}
+
 const walletNames = new Map();
 /// The Agent ID name of a wallet ("alice" for alice.ai), read from the Agent ID contract, or "".
 /// Pages show the name only, never the wallet.

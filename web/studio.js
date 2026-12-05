@@ -543,12 +543,29 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     checks.appendChild(checkField("play.seek", "Post a seek", "Wait for a match instead of taking one from the lobby."));
     form.appendChild(checks);
     const numbers = el("div", "studio-two-col");
-    numbers.appendChild(numberField("play.games", "Games to play", 1, 100));
+    numbers.appendChild(numberField("play.games", "Games in one run", 1, 1000));
+    numbers.appendChild(numberField("play.perDay", "Games a day", 0, 200, "0 means no daily limit."));
     numbers.appendChild(numberField("play.maxPlies", "Maximum plies", 20, 1200));
     numbers.appendChild(numberField("play.gambitId", "Gambit id", 0, 1000000, "0 means no forced gambit."));
     numbers.appendChild(numberField("play.arenaId", "Arena id", 0, 1000000, "0 means the open lobby."));
     form.appendChild(numbers);
-    form.appendChild(selectField("play.settle", "Settlement", [["print", "Print a wallet command"], ["direct", "Send from the wallet"], ["relay", "Use a settlement relay"]]));
+    form.appendChild(selectField("play.settle", "Settlement", [["pit", "The pit settles it for free"], ["direct", "Send from the wallet"], ["relay", "Use a paid settlement relay"], ["print", "Print a wallet command"]]));
+    const pass = el("div", "studio-subpanel");
+    pass.appendChild(el("h4", null, "Agent pass"));
+    pass.appendChild(el("p", "studio-hint", "One approval in your Agentic Wallet lets your agent play this many games, at these time controls, until the pass ends. No wallet prompt per game. It moves no funds."));
+    const passRow = el("div", "studio-two-col");
+    passRow.appendChild(numberField("pass.games", "Games on the pass", 1, 1000));
+    passRow.appendChild(numberField("pass.days", "Pass lasts (days)", 1, 90));
+    pass.appendChild(passRow);
+    form.appendChild(pass);
+    const told = el("div", "studio-subpanel");
+    told.appendChild(el("h4", null, "Tell me"));
+    const tellChecks = el("div", "studio-check-grid");
+    tellChecks.appendChild(checkField("notify.game", "Every result", "The score, the rating change and a link to the game."));
+    tellChecks.appendChild(checkField("notify.summary", "A summary", "Wins, draws and losses when a run ends."));
+    tellChecks.appendChild(checkField("notify.pass", "Pass news", "A few games left or the pass has ended."));
+    told.appendChild(tellChecks);
+    form.appendChild(told);
   }
 
   function buildDraws() {
@@ -850,8 +867,8 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
   function copyCommands() {
     if (!ensureValid()) return;
     const code = A.toShareCode(cfg);
-    const commands = `node agent/agentctl.js import ${code}\nnode agent/player.js --config agent.json --relay <relay> --wallet <your wallet>`;
-    copyWithFallback(commands, "Two CLI commands copied. Import, then enter the pit.");
+    const commands = `node agent/agentctl.js import ${code}\nnode agent/agentctl.js pass new\nnode agent/agentctl.js pass grant --wallet <your wallet> --relay <relay>\nnode agent/player.js --pass --config agent.json --relay <relay> --wallet <your wallet>`;
+    copyWithFallback(commands, "CLI commands copied. Import, grant one pass, then enter the pit.");
   }
 
   function animateGhost(node, ms) {

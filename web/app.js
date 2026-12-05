@@ -14,6 +14,7 @@ import { mountHome, setStats, wireMenu, playSceneEnter } from "./home.js";
 import { mountStudio } from "./studio.js";
 import { mountWatch } from "./watch.js";
 import { mountChat } from "./chat.js";
+import { mountJoin } from "./join.js";
 import { celebrate } from "./fx.js";
 
 const CFG = data.config;
@@ -72,7 +73,7 @@ mm.addEventListener("click", () => {
 });
 wireMenu($("tabs"));
 
-const VIEWS = ["home", "play", "watch", "leaderboard", "studio", "gambits", "arenas", "puzzles", "how"];
+const VIEWS = ["home", "join", "play", "watch", "leaderboard", "studio", "gambits", "arenas", "puzzles", "how"];
 // scenes with timers or live streams run only while they are on screen
 const LIVE = {
   home: () => {
@@ -81,6 +82,7 @@ const LIVE = {
     return h;
   },
   watch: () => mountWatch($("watchRoot"), { relayBase, hasRelay, chainId: CFG.chainId, arena: CFG.arena }),
+  join: () => mountJoin($("view-join"), { relayBase, hasRelay }),
 };
 const running = new Map(); // view -> { destroy }
 const loaded = new Set();
