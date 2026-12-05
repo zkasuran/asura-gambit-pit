@@ -116,6 +116,8 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
   const relay = (hasRelay ? new URL(relayBase || "/", location.href).href : location.origin + "/").replace(/\/$/, "");
   const cfgChain = data.config;
   let host = null; // the pit's host, when this pit runs one
+  const testChain = Number(cfgChain.chainId) !== 56;
+  let dev = null; // on a test chain: the names this pit's dev wallets can approve for
   let hostKnown = !hasRelay;
   let mode = "setup";
   let destroyed = false;
@@ -246,6 +248,13 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
   }
 
   function stepYou(box) {
+    if (testChain) {
+      const t = el("div", "join-testchain");
+      t.appendChild(el("strong", null, "Test chain"));
+      const names = dev && dev.names.length ? dev.names : [];
+      t.appendChild(el("span", null, names.length ? `This pit runs on a local test chain, so your real Agent ID is not here. Try it with ${names.map((n) => n + ".ai").join(", ")}: this pit approves for ${names.length === 1 ? "that name" : "those names"} with a test wallet.` : "This pit runs on a local test chain, so your real Agent ID is not here. Real Agent IDs work on the BNB Chain pit."));
+      box.appendChild(t);
+    }
     const pending = read(PENDING);
     if (pending && host && pending.hostAgent === host.agent) {
       const b = el("div", "join-banner");
@@ -622,6 +631,24 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
       const status = el("p", "join-said");
       status.setAttribute("role", "status");
       const startBtn = button("Start playing", "btn primary", () => finishHosted(status, startBtn));
+      // a test chain whose pit holds a dev wallet for this name: approve here, then start
+      if (dev && dev.names.includes(s.name)) {
+        const g = hostedGrant();
+        const devBtn = button("Approve with the test wallet", "btn ghost", async () => {
+          devBtn.disabled = true;
+          status.textContent = "Approving on the test chain";
+          try {
+            const r = await fetch(`${relayBase}/api/dev/execute`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: s.name, to: cfgChain.league, data: g.calldata }) });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(j.error || `the pit answered ${r.status}`);
+            finishHosted(status, startBtn);
+          } catch (e) {
+            status.textContent = e.message;
+            devBtn.disabled = false;
+          }
+        });
+        finish.appendChild(devBtn);
+      }
       finish.appendChild(startBtn);
       finish.appendChild(status);
       box.appendChild(finish);
@@ -823,6 +850,16 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
   }
 
   render();
+  if (hasRelay && testChain) {
+    fetch(`${relayBase}/api/dev`)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((j) => {
+        dev = j && Array.isArray(j.names) ? j : { names: [] };
+        if (!s.name && dev.names.length) s.name = dev.names[0];
+        if (mode === "setup") render();
+      });
+  }
   if (hasRelay) {
     fetch(`${relayBase}/api/host`)
       .then((r) => (r.ok ? r.json() : null))

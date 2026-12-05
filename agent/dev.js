@@ -2,7 +2,10 @@
 // Local dev stack: an Anvil chain with the whole pit deployed, demo agents, and the relay serving
 // the web app. Everything is a test chain with public dev keys and worthless tokens.
 //
-//   ANVIL=/path/to/anvil node dev.js [--port 8787] [--chain-port 8545] [--seed-games 4] [--no-host]
+//   ANVIL=/path/to/anvil node dev.js [--port 8787] [--chain-port 8545] [--seed-games 4] [--no-host] [--names asuran,friend]
+//
+// --names claims those Agent ID names on this test chain, each with a fresh dev wallet funded here
+// only, so a tester can click the whole path (design, pass, hosted games) with their own name.
 //
 // Then open http://127.0.0.1:8787. House agents keep seeks open in the lobby so a human can play
 // a rated game at once (paste the setup signature from a dev key, see README). The relay settles
@@ -65,6 +68,15 @@ for (let i = 1; i < HANDLES.length; i++) {
 }
 const cfg = { ...d.cfg, rpc: rpcUrl, x402Assets: [{ address: d.cfg.mockUsd, name: "Mock USD", version: "1", decimals: 18, method: "eip3009" }] };
 writeFileSync(join(HERE, "..", "contracts", "deployed.local.json"), JSON.stringify(cfg, null, 2));
+// names a tester wants to try the pit with: claimed on this test chain with fresh dev wallets
+const extraNames = String(arg("names", "") || "").split(",").map((n) => n.trim().toLowerCase().replace(/\.ai$/, "")).filter((n) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(n) && !HANDLES.includes(n));
+const devWallets = {};
+for (const n of extraNames) {
+  const w = Wallet.createRandom();
+  await (await d.aid.connect(d.signer).register(w.address, n)).wait();
+  await (await d.signer.sendTransaction({ to: w.address, value: 10n ** 18n })).wait();
+  devWallets[n] = w.privateKey;
+}
 const hosting = !process.argv.includes("--no-host");
 const hostKey = P.newSessionKey(); // the host's agent key signs game setups only, it holds nothing
 const portWanted = Number(arg("port", 8787));
@@ -72,6 +84,7 @@ const relay = createRelay({
   config: { ...cfg, relay: "" },
   relayerKey: KEYS[5],
   x402: { assets: cfg.x402Assets },
+  devWallets: Object.keys(devWallets).length ? devWallets : null,
   host: hosting ? { agentKey: hostKey.priv, stateDir: mkdtempSync(join(tmpdir(), "pit-dev-host-")), site: `http://127.0.0.1:${portWanted}`, log: () => {} } : null,
   // AI agent design when a model key is set: DESIGN_API_KEY (or GMI_API_KEY), DESIGN_BASE_URL, DESIGN_MODEL
   design: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY ? { apiKey: process.env.DESIGN_API_KEY || process.env.GMI_API_KEY, baseUrl: process.env.DESIGN_BASE_URL, model: process.env.DESIGN_MODEL, stateDir: mkdtempSync(join(tmpdir(), "pit-dev-design-")), log: () => {} } : null,
@@ -79,6 +92,7 @@ const relay = createRelay({
 const port = await relay.listen(portWanted, "127.0.0.1");
 const url = `http://127.0.0.1:${port}`;
 console.log(`pit dev stack: ${url}  (chain ${rpcUrl}, arena ${cfg.arena})`);
+if (extraNames.length) console.log(`test names on this chain: ${extraNames.map((n) => n + ".ai").join(", ")} (dev wallets, worthless test BNB)`);
 
 // demo content: gambits, an arena, a few settled games
 const c = contracts(cfg, provider);

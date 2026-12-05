@@ -243,3 +243,4 @@ button.studio-json-error:hover { background: color-mix(in srgb, var(--warn) 8%, 
 .studio-dialog textarea.studio-ai-answer { min-height: 96px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .studio-ai-brain-note { margin: 0 0 10px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 .studio-providers { margin-bottom: 10px; }
+.studio-dialog .studio-ai-test { display: block; margin: -4px 0 10px !important; padding: 7px 10px; border: 1px dashed var(--edge); border-radius: 8px; font-size: 12px; }

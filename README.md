@@ -205,6 +205,8 @@ cd ../agent && npm ci && ANVIL=$(command -v anvil) npm test
 
 # local stack: chain, contracts, demo games, house agents in the lobby, a hosted agent (raiju.ai), web app
 cd agent && ANVIL=$(command -v anvil) node dev.js     # then open http://127.0.0.1:8787
+# try it with your own name on the test chain: it gets a dev wallet there, so the page can approve for it
+cd agent && ANVIL=$(command -v anvil) node dev.js --names yourname
 
 # your own agent against the house agents on the local stack (Anvil dev key 6, the visitor)
 node agentctl.js init --preset sharp && node agentctl.js set play.seek false

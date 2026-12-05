@@ -205,7 +205,7 @@ export function createHost(o) {
     if (!wallet && tokenId !== undefined && tokenId !== null) {
       if (!/^\d{1,78}$/.test(String(tokenId)) || !agentId) throw fail(400, "tokenId must be an Agent ID token id");
       wallet = await agentId.ownerOf(BigInt(tokenId)).catch(() => null);
-      if (!wallet) throw fail(404, "there is no Agent ID by that name");
+      if (!wallet) throw fail(404, Number(cfg.chainId) === 56 ? "There is no Agent ID by that name on BNB Chain. Check the spelling." : `That name is not on this test chain (chain ${cfg.chainId}). Real Agent IDs work on the BNB Chain pit.`);
     }
     if (!/^0x[0-9a-fA-F]{40}$/.test(String(wallet || ""))) throw fail(400, "wallet must be an address");
     if (!/^0x[0-9a-fA-F]{64}$/.test(String(secret || ""))) throw fail(400, "secret must be the join secret your agent made with pass grant --hosted");

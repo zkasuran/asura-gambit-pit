@@ -121,3 +121,7 @@
 .join-answer { margin-top: 8px; }
 .join-tag-own { margin-left: 6px; background: var(--acc); color: var(--acc-ink); }
 .join-ai > .join-said { display: block; margin-top: 6px; }
+
+/* a local test chain: say so before anyone types a real name */
+.join-testchain { display: grid; gap: 2px; margin-bottom: 12px; padding: 9px 12px; border: 1px dashed var(--edge); border-radius: 10px; background: var(--panel2); color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.join-testchain strong { color: var(--ink); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }

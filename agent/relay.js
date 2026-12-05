@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { Contract, Interface, JsonRpcProvider, NonceManager, Wallet } from "ethers";
 import { GameSession } from "../web/lib/session.js";
 import * as P from "../web/lib/protocol.js";
+import { selector } from "../web/lib/abi.js";
 import * as chess from "../web/lib/chess.js";
 import { review } from "./lib/review.js";
 import { BSC_ASSETS, LocalFacilitator, RemoteFacilitator, paymentRequired, withPayment } from "./lib/x402.js";
@@ -695,6 +696,28 @@ export function createRelay(opts) {
       }
       if ((m = /^\/x402\/review\/(0x[0-9a-f]{64})$/.exec(p)) && req.method === "GET") return await serveReview(req, res, m[1]);
       if (p === "/x402/settle" && req.method === "POST") return await serveSettle(req, res);
+      // test chains only: dev wallets for names a tester claims with dev.js --names, so the
+      // whole path can be clicked through without a Binance wallet. Never on BNB Chain.
+      if (p === "/api/dev" && req.method === "GET") {
+        if (Number(cfg.chainId) === 56) return json(res, 404, { error: "not a test chain" });
+        return json(res, 200, { chainId: cfg.chainId, names: Object.keys(devWallets || {}) });
+      }
+      if (p === "/api/dev/execute" && req.method === "POST") {
+        if (!devWallets) return json(res, 404, { error: "not a test chain" });
+        const b = await body(req);
+        const w = devWallets[String(b.name || "").toLowerCase().replace(/\.ai$/, "")];
+        if (!w) return json(res, 404, { error: "no dev wallet for that name" });
+        const data = String(b.data || "");
+        const sel = data.slice(0, 10).toLowerCase();
+        if (!P.sameAddress(String(b.to || ""), cfg.league) || ![selector(P.SIG.grantPass), selector(P.SIG.endPass)].includes(sel)) return json(res, 400, { error: "a dev wallet only grants or ends an Agent pass" });
+        try {
+          const tx = await w.sendTransaction({ to: cfg.league, data });
+          await tx.wait();
+          return json(res, 200, { tx: tx.hash });
+        } catch (e) {
+          return json(res, 400, { error: e.shortMessage || e.message });
+        }
+      }
       // AI agent design: three designs per Agent ID, kept under it
       if (p === "/api/design" && req.method === "GET") return json(res, 200, { open: !!(designer && opts.design && opts.design.apiKey), perAgent: 3 });
       if (p === "/api/design" && req.method === "POST") {
@@ -733,10 +756,12 @@ export function createRelay(opts) {
   });
 
   let host = null;
+  const devWallets = opts.devWallets && Number(cfg.chainId) !== 56 && provider ? Object.fromEntries(Object.entries(opts.devWallets).map(([n, k]) => [n, new NonceManager(new Wallet(k, provider))])) : null;
   // the designer reads the Agent ID contract to check that a name is a real Agent ID
   const agentIdReader = provider && cfg.agentId ? new Contract(cfg.agentId, ["function ownerOf(uint256) view returns (address)"], provider) : null;
   const designer = opts.design
     ? createDesigner({
+        chainId: cfg.chainId,
         ...opts.design,
         stateDir: opts.design.stateDir || join(homedir(), ".asura-pit", "designs"),
         ownerOf: opts.design.ownerOf || (async (id) => (agentIdReader ? await agentIdReader.ownerOf(BigInt(id)).catch(() => null) : null)),

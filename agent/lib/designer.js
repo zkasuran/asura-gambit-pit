@@ -31,6 +31,12 @@ export async function askDesignModel({ baseUrl, apiKey, model, prompt, timeoutMs
   return String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "");
 }
 
+/// Why a name was not found, in words that say which network was asked.
+export function missingName(name, chainId) {
+  if (Number(chainId) === 56) return `There is no Agent ID ${name}.ai on BNB Chain. Check the spelling: the name you claimed in the Binance app.`;
+  return `${name}.ai is not on this test chain (chain ${chainId || "local"}). Real Agent IDs work on the BNB Chain pit. Here only the test chain's names work.`;
+}
+
 export function createDesigner(o) {
   const { stateDir, apiKey, ownerOf, log = () => {} } = o;
   const baseUrl = String(o.baseUrl || "https://api.gmi-serving.com/v1").replace(/\/$/, "");
@@ -66,7 +72,7 @@ export function createDesigner(o) {
     const wish = String(prompt || "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
     if (wish.length < 3 || wish.length > 400) throw fail(400, "describe your agent in 3 to 400 characters");
     const id = tokenIdOf(n);
-    if (!(await ownerOf(id))) throw fail(404, `there is no Agent ID ${n}.ai`);
+    if (!(await ownerOf(id))) throw fail(404, missingName(n, o.chainId));
     if (today.day !== dayKey()) today = { day: dayKey(), all: 0, byIp: new Map() };
     if (used(id) >= perAgent) throw fail(429, `${n}.ai has used its ${perAgent} AI designs. The Agent studio has no limit`);
     if ((today.byIp.get(ip) || 0) >= perIpDaily) throw fail(429, "this device has made its AI designs for today. The Agent studio has no limit");

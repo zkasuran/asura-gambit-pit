@@ -136,7 +136,8 @@ test("three designs per Agent ID, kept under it, and parallel requests cannot pa
 test("a name that is not an Agent ID, a bad prompt or a closed designer is refused before any model call", async () => {
   const d = designer();
   const n = asks.length;
-  await assert.rejects(d.design({ name: "nobody-at-all", prompt: "anything goes" }), (e) => e.status === 404);
+  await assert.rejects(d.design({ name: "nobody-at-all", prompt: "anything goes" }), (e) => e.status === 404 && /not on this test chain/.test(e.message));
+  await assert.rejects(designer({ chainId: 56 }).design({ name: "nobody-at-all", prompt: "anything goes" }), (e) => e.status === 404 && /on BNB Chain\. Check the spelling/.test(e.message));
   await assert.rejects(d.design({ name: "Not A Name!", prompt: "anything goes" }), (e) => e.status === 400);
   await assert.rejects(d.design({ name: "tengu", prompt: "x" }), (e) => e.status === 400);
   await assert.rejects(d.design({ name: "tengu", prompt: "y".repeat(401) }), (e) => e.status === 400);
@@ -188,5 +189,39 @@ test("the relay serves AI design per Agent ID: design, list and the limit", asyn
     assert.ok(!JSON.stringify(list).includes("0x00000000000000000000000000000000000000aa"), "no wallet in the answer");
   } finally {
     await relay.close();
+  }
+});
+
+test("a test chain's dev wallets approve only a pass, and never on BNB Chain", async () => {
+  const { createRelay } = await import("../relay.js");
+  const key = "0x" + "11".repeat(32);
+  const addrs = (league) => ({ league, arena: "0x" + "55".repeat(20), gambitBook: "0x" + "66".repeat(20), agentId: "0x" + "77".repeat(20), engine: "0x" + "88".repeat(20) });
+  const off = createRelay({ config: { chainId: 56, rpc: "http://127.0.0.1:1", ...addrs("0x" + "22".repeat(20)) }, devWallets: { tester: key } });
+  const offUrl = `http://127.0.0.1:${await off.listen(0)}`;
+  try {
+    assert.equal((await fetch(`${offUrl}/api/dev`)).status, 404, "no dev wallets on BNB Chain");
+  } finally {
+    await off.close();
+  }
+  const league = "0x" + "33".repeat(20);
+  const on = createRelay({ config: { chainId: 31337, rpc: "http://127.0.0.1:1", ...addrs(league) }, devWallets: { tester: key } });
+  const onUrl = `http://127.0.0.1:${await on.listen(0)}`;
+  try {
+    assert.deepEqual(await (await fetch(`${onUrl}/api/dev`)).json(), { chainId: 31337, names: ["tester"] });
+    const exec = (b) => fetch(`${onUrl}/api/dev/execute`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+    assert.equal((await exec({ name: "tester", to: "0x" + "44".repeat(20), data: "0x" })).status, 400, "only the league");
+    assert.equal((await exec({ name: "tester", to: league, data: "0xa9059cbb" + "00".repeat(64) })).status, 400, "only grantPass or endPass");
+    assert.equal((await exec({ name: "someone-else", to: league, data: "0x" })).status, 404);
+  } finally {
+    await on.close();
+  }
+  // a test chain without dev wallets says so with an empty list, so the page shows no error
+  const none = createRelay({ config: { chainId: 31337, rpc: "http://127.0.0.1:1", ...addrs(league) } });
+  const noneUrl = `http://127.0.0.1:${await none.listen(0)}`;
+  try {
+    assert.deepEqual(await (await fetch(`${noneUrl}/api/dev`)).json(), { chainId: 31337, names: [] });
+    assert.equal((await fetch(`${noneUrl}/api/dev/execute`, { method: "POST", body: "{}" })).status, 404);
+  } finally {
+    await none.close();
   }
 });

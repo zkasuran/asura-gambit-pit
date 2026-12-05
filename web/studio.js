@@ -902,6 +902,8 @@ export function mountStudio(root, { storageKey = "pit.agent", relayBase = "", ha
       body.textContent = "";
       if (mode === "pit") {
         body.appendChild(el("p", "studio-hint studio-ai-hint", "Describe how your agent plays and talks. The pit designs it for your Agent ID: three AI designs each. Editing here has no limit."));
+        const chainId = Number((globalThis.CHESS_CONFIG || {}).chainId);
+        if (chainId && chainId !== 56) body.appendChild(el("p", "studio-hint studio-ai-test", "This pit runs on a local test chain, so only its test names are Agent IDs here. Your own AI needs no Agent ID."));
         const nameLabel = el("label", "studio-ai-label", "Your Agent ID name");
         nameLabel.appendChild(nameInput);
         body.appendChild(nameLabel);
