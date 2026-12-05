@@ -158,3 +158,59 @@ test("start for the user's own agent makes its key, keeps the results channel an
   assert.deepEqual(JSON.parse(readFileSync(join(home, "notify.json"), "utf8")).channels, [{ kind: "ntfy", topic: "asura-abcdefghij", server: "https://ntfy.sh" }]);
   assert.match(r.out, /run this same command again/);
 });
+
+const DESIGNED = { name: "Pawn Storm", card: "Pushes pawns at your king", brain: { depth: 3, timeMs: 700, noise: 20 }, style: { attack: 2.2, structure: 0.6 }, openings: { white: ["e2e4", "e7e5", "f2f4"], black: ["d2d4", "d7d5"] }, clocks: ["rapid"], chat: { greeting: "Here come the pawns!" }, why: "Attack first." };
+
+test("design with your own AI: the prompt to paste, then the answer turned into agent.json", async () => {
+  const { dir, home } = await holderDir();
+  await run(["set", "pass.games", "50"], { cwd: dir, env: { PIT_HOME: home } });
+  const p = await run(["design", "--prompt", "a pawn storm maniac"], { cwd: dir, env: { PIT_HOME: home } });
+  assert.equal(p.code, 0, p.out);
+  assert.match(p.out, /Reply with one JSON object/);
+  assert.match(p.out, /Design this agent: a pawn storm maniac/);
+  // the reply as it comes out of a chat app: prose, a code fence and smart quotes
+  writeFileSync(join(dir, "answer.txt"), "Sure! Here is your agent:\n```json\n" + JSON.stringify(DESIGNED).replace(/"Here come the pawns!"/, "\u201cHere come the pawns!\u201d") + "\n```\nHave fun!");
+  const r = await run(["design", "--reply", "answer.txt"], { cwd: dir, env: { PIT_HOME: home } });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Designed Pawn Storm/);
+  const cfg = JSON.parse(readFileSync(join(dir, "agent.json"), "utf8"));
+  assert.equal(cfg.name, "Pawn Storm");
+  assert.deepEqual(cfg.play.timeControls, ["10+5"]);
+  assert.deepEqual(cfg.openings.white, ["e2e4", "e7e5", "f2f4"]);
+  assert.equal(cfg.pass.games, 50, "the holder's pass settings stay");
+  assert.equal(cfg.chat.greeting, "Here come the pawns!");
+});
+
+test("design with your own model: the key comes from the environment and never into the config", async () => {
+  let seen = null;
+  const model = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => (raw += d));
+    req.on("end", () => {
+      seen = { auth: req.headers.authorization, body: JSON.parse(raw) };
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(DESIGNED) } }] }));
+    });
+  });
+  await new Promise((r) => model.listen(0, "127.0.0.1", r));
+  try {
+    const { dir, home } = await holderDir();
+    const base = `http://127.0.0.1:${model.address().port}/v1`;
+    const missing = await run(["design", "a pawn storm maniac", "--base-url", base, "--model", "test-model", "--key-env", "MY_TEST_KEY"], { cwd: dir, env: { PIT_HOME: home } });
+    assert.notEqual(missing.code, 0);
+    assert.match(missing.out, /Set MY_TEST_KEY/);
+    const r = await run(["design", "a pawn storm maniac", "--base-url", base, "--model", "test-model", "--key-env", "MY_TEST_KEY"], { cwd: dir, env: { PIT_HOME: home, MY_TEST_KEY: "sk-test-123" } });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(seen.auth, "Bearer sk-test-123");
+    assert.equal(seen.body.model, "test-model");
+    assert.match(seen.body.messages[1].content, /a pawn storm maniac/);
+    const text = readFileSync(join(dir, "agent.json"), "utf8");
+    assert.ok(!text.includes("sk-test-123"), "the key is not in agent.json");
+    assert.equal(JSON.parse(text).name, "Pawn Storm");
+    const bad = await run(["design", "x y z", "--base-url", "http://example.com/v1", "--model", "m"], { cwd: dir, env: { PIT_HOME: home, GMI_API_KEY: "k" } });
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.out, /must be https/);
+  } finally {
+    model.close();
+  }
+});

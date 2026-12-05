@@ -110,7 +110,8 @@ test("an opening line is replayed from the start position", () => {
   assert.deepEqual(legalLine(["e2e5"]), []);
   assert.equal(legalLine(new Array(30).fill(0).map((_, i) => (i % 4 === 0 ? "g1f3" : i % 4 === 1 ? "g8f6" : i % 4 === 2 ? "f3g1" : "f6g8"))).length, 10);
   assert.deepEqual(jsonFromReply('Sure! ```json\n{"name":"A"}\n``` enjoy'), { name: "A" });
-  assert.throws(() => jsonFromReply("no design here"), /without a design/);
+  assert.throws(() => jsonFromReply("no design here"), /holds no design/);
+  assert.equal(jsonFromReply("Here it is: {\u201cname\u201d: \u201cSmart Quotes\u201d}").name, "Smart Quotes", "a reply copied from a chat app with smart quotes");
 });
 
 test("three designs per Agent ID, kept under it, and parallel requests cannot pass the limit", async () => {

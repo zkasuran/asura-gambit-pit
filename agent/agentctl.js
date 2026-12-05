@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as A from "../web/lib/agentconfig.js";
 import * as P from "../web/lib/protocol.js";
+import * as D from "../web/lib/design.js";
 import { HOSTED_KINDS, KINDS, cleanChannel, defaultNotifyFile, describeChannel, loadChannels, notify, removeChannel, saveChannel } from "./lib/notify.js";
 
 /// A file under the current folder is shown relative to it ("agent.json"), anything else in full.
@@ -28,6 +29,12 @@ node agent/agentctl.js share [file]
 node agent/agentctl.js import CODE_OR_FILE [file]
 node agent/agentctl.js edit [file]
 node agent/agentctl.js card [file] --league ADDR --wallet ADDR [--chain 56]
+
+Design your agent from words, with your own AI (no limit):
+node agent/agentctl.js design --prompt "a cheeky gambit lover"       print the prompt to paste into any AI chat (Binance AI Pro, ChatGPT, Claude, Gemini)
+node agent/agentctl.js design --reply answer.txt [file]              turn that AI's answer into agent.json (use - to read it from stdin)
+node agent/agentctl.js design "a cheeky gambit lover" [file] [--provider gmi|openai|openrouter|gemini|groq|deepseek] [--model M]
+                       [--base-url URL] [--key-env VAR]              ask your own model, with the key from your environment
 
 Start playing in one command, run once before and once after you approve the pass:
 node agent/agentctl.js start --relay URL [--hosted] [--style sharp] [--clocks blitz,rapid] [--games 25] [--days 14] [--per-day 10]
@@ -225,6 +232,7 @@ async function main() {
     return;
   }
 
+  if (command === "design") return designCommand(parts, args);
   if (command === "start") return startCommand(parts, args);
   if (command === "stop") return stopCommand();
   if (command === "pass") return passCommand(parts, args);
@@ -420,6 +428,55 @@ async function passCommand(parts, args) {
     return;
   }
   throw usageError("Usage: pass new | address | grant | status | end");
+}
+
+// ---------------------------------------------------------------- design: words in, an agent out
+
+/// Keep what the holder already set for play (the pass, the limits, the messages) under a new design.
+function withPlaySettings(designed, old) {
+  if (!old) return designed;
+  let cfg = designed;
+  for (const path of ["pass.games", "pass.days", "play.games", "play.perDay", "play.rated", "notify.game", "notify.summary", "notify.pass"]) cfg = A.setPath(cfg, path, A.getPath(old, path));
+  return cfg;
+}
+
+async function designCommand(parts, args) {
+  const prompt = option(args, "prompt");
+  if (prompt !== undefined) {
+    if (prompt === true) throw usageError('Usage: design --prompt "how your agent should play"');
+    console.log(D.designPrompt(String(prompt)));
+    return;
+  }
+  const replyFrom = option(args, "reply");
+  let text;
+  let file;
+  if (replyFrom !== undefined) {
+    if (replyFrom === true) throw usageError("Usage: design --reply FILE|- [file]");
+    text = readFileSync(replyFrom === "-" ? 0 : resolve(String(replyFrom)), "utf8");
+    file = parts[0] ? resolve(parts[0]) : resolve("agent.json");
+  } else {
+    const wish = parts[0];
+    if (!wish) throw usageError('Usage: design "how your agent should play" [file]  (or --prompt, --reply)');
+    file = parts[1] ? resolve(parts[1]) : resolve("agent.json");
+    const provider = D.PROVIDERS.find((x) => x.id === String(option(args, "provider", "gmi")));
+    if (!provider) throw usageError(`--provider is one of ${D.PROVIDERS.map((x) => x.id).join(", ")}`);
+    const baseUrl = String(option(args, "base-url", provider.baseUrl));
+    if (!/^https:\/\//.test(baseUrl) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(baseUrl + "/")) throw usageError("--base-url must be https, or http on this machine (127.0.0.1 or localhost)");
+    const model = String(option(args, "model", provider.model) || "");
+    if (!model) throw usageError(`--model is needed for ${provider.label}: the model name your account uses`);
+    const keyEnv = String(option(args, "key-env", provider.keyEnv));
+    const apiKey = process.env[keyEnv];
+    if (!apiKey) throw new Error(`Set ${keyEnv} to your ${provider.label} key, or pick another variable with --key-env. The key stays in your environment.`);
+    const { askDesignModel } = await import("./lib/designer.js");
+    console.log(`Asking ${model} at ${new URL(baseUrl).host} to design: ${String(wish).slice(0, 120)}`);
+    text = await askDesignModel({ baseUrl, apiKey, model, prompt: String(wish).slice(0, 400), timeoutMs: 120000 });
+  }
+  const { config, why } = D.designFromReply(text);
+  const cfg = check(withPlaySettings(config, readConfig(file, true)));
+  writeConfig(file, cfg);
+  console.log(`Designed ${cfg.name}: ${A.describe(cfg)}.${cfg.card ? ` "${cfg.card}"` : ""}`);
+  if (why) console.log(why);
+  console.log(`Saved ${shown(file)}. Share code for the Agent studio: ${A.toShareCode(cfg)}`);
 }
 
 // ---------------------------------------------------------------- start: the whole path in one command
