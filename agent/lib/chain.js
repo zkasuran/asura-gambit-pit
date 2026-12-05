@@ -134,6 +134,20 @@ function baw(args) {
   return j.data;
 }
 
+/// The address of the Agentic Wallet this machine is signed in to, from `baw wallet address`.
+/// The first EVM address in its answer, so a change in the answer's shape does not break it.
+export function bawWalletAddress() {
+  let data;
+  try {
+    data = baw(["wallet", "address"]);
+  } catch (e) {
+    throw new Error(`could not read the Agentic Wallet address (${e.message}). Pass --wallet ADDR`);
+  }
+  const m = /0x[0-9a-fA-F]{40}/.exec(JSON.stringify(data));
+  if (!m) throw new Error("baw wallet address gave no EVM address. Pass --wallet ADDR");
+  return getAddress(m[0]);
+}
+
 async function confirm(question) {
   if (!process.stdin.isTTY) throw new Error("confirmation needs an interactive terminal: run the command yourself and pass the result");
   const rl = createInterface({ input: process.stdin, output: process.stdout });

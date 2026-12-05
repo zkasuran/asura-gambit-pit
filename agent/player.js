@@ -36,7 +36,7 @@ import { RelayClient } from "./lib/relayClient.js";
 import { describeChannel, defaultNotifyFile, loadChannels } from "./lib/notify.js";
 import { runAgent } from "./lib/runner.js";
 import { homedir } from "node:os";
-import { BawSigner, KeySigner, PassSigner, contracts, loadConfig, passFrom } from "./lib/chain.js";
+import { BawSigner, KeySigner, PassSigner, bawWalletAddress, contracts, loadConfig, passFrom } from "./lib/chain.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -634,9 +634,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const kind = arg("pass") ? "pass" : arg("signer", "baw");
   let signer;
   if (kind === "pass") {
-    const wallet = arg("wallet");
-    if (!wallet || wallet === true) throw new Error("--wallet <the holder's Agentic Wallet address> is required with --pass");
+    // the holder's wallet: --wallet, else the Agentic Wallet this machine is signed in to
+    const wallet = arg("wallet") && arg("wallet") !== true ? String(arg("wallet")) : bawWalletAddress();
     signer = new PassSigner(wallet, readAgentKey(arg("agent-key")));
+    console.log(`playing for the Agent ID of ${wallet} under its Agent pass`);
   } else if (kind === "key") {
     if (!process.env.AGENT_KEY) throw new Error("set AGENT_KEY (local test chains only)");
     if (Number(cfg.chainId) === 56) throw new Error("--signer key is for test chains. Use --signer baw or --pass on BNB Chain.");
@@ -657,7 +658,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (channels.length) console.log(`results go to: ${channels.map(describeChannel).join("; ")}`);
   const defaultSettle = kind === "key" ? "direct" : kind === "pass" ? "pit" : "print";
   const settle = pick("settle", agent && agent.play.settle, defaultSettle);
+  // a stop (SIGTERM) lets the game in progress finish, so no opponent is left waiting; a second one stops at once
+  const stopper = new AbortController();
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      if (stopper.signal.aborted) process.exit(0);
+      stopper.abort();
+      console.log("stopping after the game in progress");
+    });
+  }
+  // --after-pid: an earlier run of this agent finishes its game first (one runner per agent)
+  const after = Number(arg("after-pid", 0));
+  if (after) {
+    const alive = () => {
+      try {
+        process.kill(after, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (alive()) console.log(`waiting for the earlier run (pid ${after}) to finish its game`);
+    while (alive() && !stopper.signal.aborted) await new Promise((r) => setTimeout(r, 2000));
+  }
   const tally = await runAgent({
+    signal: stopper.signal,
     cfg,
     provider,
     signer,
@@ -677,6 +702,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         signer,
         tc,
         alsoTake: allowed,
+        signal: stopper.signal,
         agent: agent || undefined,
         seek: arg("seek") !== undefined ? !!arg("seek") : agent ? agent.play.seek : false,
         seekTimeoutMs: agent && agent.play.seek ? seekTimeoutMs : undefined,

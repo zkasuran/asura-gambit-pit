@@ -307,3 +307,16 @@ test("pass categories follow the time controls", () => {
   assert.equal(P.categoriesOf(["3+2", "10+5", "1d"]), 2 | 4 | 16);
   assert.deepEqual(P.categoryNames(2 | 16), ["Blitz", "Daily"]);
 });
+
+test("a pass for the pit's host records the config with the join secret", () => {
+  const s1 = "0x" + "a1".repeat(32);
+  const s2 = "0x" + "b2".repeat(32);
+  const h = A.hostedPassHash(A.PRESETS.sharp, s1);
+  assert.match(h, /^0x[0-9a-f]{64}$/);
+  assert.equal(A.hostedPassHash(A.fromShareCode(A.toShareCode(A.PRESETS.sharp)), s1), h, "the shared config gives the same hash");
+  assert.equal(A.hostedPassHash(A.PRESETS.sharp, s1.toUpperCase().replace("0X", "0x")), h, "hex case does not matter");
+  assert.notEqual(A.hostedPassHash(A.PRESETS.sharp, s2), h, "another secret, another hash");
+  assert.notEqual(A.hostedPassHash(A.PRESETS.solid, s1), h, "another config, another hash");
+  assert.notEqual(h, A.configHash(A.PRESETS.sharp), "the config alone does not open it");
+  for (const bad of ["", "0x1234", "a1".repeat(32), null]) assert.throws(() => A.hostedPassHash(A.PRESETS.sharp, bad), /join secret/);
+});

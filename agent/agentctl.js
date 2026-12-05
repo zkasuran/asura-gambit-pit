@@ -3,7 +3,8 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, chmodSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import * as A from "../web/lib/agentconfig.js";
 import * as P from "../web/lib/protocol.js";
 import { HOSTED_KINDS, KINDS, cleanChannel, defaultNotifyFile, describeChannel, loadChannels, notify, removeChannel, saveChannel } from "./lib/notify.js";
@@ -28,17 +29,22 @@ node agent/agentctl.js import CODE_OR_FILE [file]
 node agent/agentctl.js edit [file]
 node agent/agentctl.js card [file] --league ADDR --wallet ADDR [--chain 56]
 
+Start playing in one command, run once before and once after you approve the pass:
+node agent/agentctl.js start --relay URL [--hosted] [--style sharp] [--clocks blitz,rapid] [--games 25] [--days 14] [--per-day 10]
+                       [--ntfy TOPIC | --openclaw TARGET [--channel whatsapp] | --discord URL | --slack URL | --webhook URL] [--code agp1...]
+node agent/agentctl.js stop                               stop after the game in progress
+
 Agent pass: your agent plays up to N games for your Agent ID without asking you each time.
 node agent/agentctl.js pass new [--force]                 make this agent's key (kept in ~/.asura-pit, mode 600)
 node agent/agentctl.js pass address                       the agent key's address
-node agent/agentctl.js pass grant [file] --wallet ADDR --relay URL [--games N] [--days D] [--agent ADDR]
-node agent/agentctl.js pass status --wallet ADDR --relay URL
-node agent/agentctl.js pass end --wallet ADDR --relay URL
+node agent/agentctl.js pass grant [file] --relay URL [--games N] [--days D] [--agent ADDR]
+node agent/agentctl.js pass status --relay URL
+node agent/agentctl.js pass end --relay URL
 
 Hosted agent: the pit plays for you when your own agent cannot stay online.
-node agent/agentctl.js pass grant [file] --wallet ADDR --relay URL --hosted   grant the pass to the pit's host
-node agent/agentctl.js host join [file] --wallet ADDR --relay URL [--ntfy TOPIC] [--webhook|--discord|--slack URL]
-node agent/agentctl.js host status --wallet ADDR --relay URL
+node agent/agentctl.js pass grant [file] --relay URL --hosted     grant the pass to the pit's host
+node agent/agentctl.js host join [file] --relay URL [--ntfy TOPIC] [--webhook|--discord|--slack URL]
+node agent/agentctl.js host status --relay URL
 
 Results to your phone or chat (kept in ~/.asura-pit/notify.json, mode 600, never in agent.json):
 node agent/agentctl.js notify add ntfy TOPIC [--server URL]
@@ -47,6 +53,7 @@ node agent/agentctl.js notify add discord|slack|webhook URL
 node agent/agentctl.js notify add openclaw TARGET [--channel whatsapp]
 node agent/agentctl.js notify list | remove KIND | test
 
+Pass, host and start commands act for the Agentic Wallet signed in on this machine (baw wallet address) unless you give --wallet ADDR.
 Options may come before or after positional arguments. The default file is agent.json.
 Use node agent/agentctl.js --help to see this list.`;
 
@@ -60,17 +67,20 @@ function option(args, name, fallback = undefined) {
   const index = args.indexOf("--" + name);
   if (index < 0) return fallback;
   const value = args[index + 1];
-  if (value === undefined || value.startsWith("--")) return true;
+  if (BOOLEAN_FLAGS.has("--" + name) || value === undefined || value.startsWith("--")) return true;
   return value;
 }
+
+// flags that never take a value: the word after them is a positional argument
+const BOOLEAN_FLAGS = new Set(["--json", "--force", "--hosted"]);
 
 function positional(args) {
   const out = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--json" || arg === "--force") continue;
+    if (BOOLEAN_FLAGS.has(arg)) continue;
     if (arg.startsWith("--")) {
-      i++;
+      if (args[i + 1] !== undefined && !args[i + 1].startsWith("--")) i++;
       continue;
     }
     out.push(arg);
@@ -117,6 +127,16 @@ function writeConfig(file, cfg) {
     if (existsSync(temp)) unlinkSync(temp);
   }
   console.log(`Saved ${shown(file)}`);
+}
+
+/// The holder's wallet: --wallet ADDR, else the Agentic Wallet this machine is signed in to.
+async function walletArg(args) {
+  const w = option(args, "wallet");
+  if (w && w !== true) return address(w, "--wallet");
+  const { bawWalletAddress } = await import("./lib/chain.js");
+  const found = bawWalletAddress();
+  console.log(`Wallet: ${found} (the Agentic Wallet signed in on this machine)`);
+  return found;
 }
 
 function address(value, label) {
@@ -205,6 +225,8 @@ async function main() {
     return;
   }
 
+  if (command === "start") return startCommand(parts, args);
+  if (command === "stop") return stopCommand();
   if (command === "pass") return passCommand(parts, args);
   if (command === "host") return hostCommand(parts, args);
   if (command === "notify") return notifyCommand(parts, args);
@@ -273,7 +295,7 @@ async function main() {
   if (command === "card") {
     const cfg = check(readConfig(target));
     const league = address(option(args, "league"), "--league");
-    const wallet = address(option(args, "wallet"), "--wallet");
+    const wallet = await walletArg(args);
     const chain = chainId(option(args, "chain", "56"));
     console.log("Preview PitLeague.setCard. Your wallet asks for confirmation before sending.");
     console.log(P.bawContractCallCommand(chain, wallet, league, P.setCardCalldata(cfg.card)));
@@ -349,7 +371,7 @@ async function passCommand(parts, args) {
     console.log(agentAddress());
     return;
   }
-  const wallet = address(option(args, "wallet"), "--wallet");
+  const wallet = await walletArg(args);
   const cfg = await relayConfig(args);
   if (sub === "grant") {
     const file = parts[1] ? resolve(parts[1]) : resolve("agent.json");
@@ -368,7 +390,7 @@ async function passCommand(parts, args) {
     const who = hosted ? `the pit's host (agent key ${agent})` : `your agent ${agent}`;
     console.log(`Grant: ${who} may play up to ${games} ${agentCfg.play.rated ? "rated" : "casual"} game${games === 1 ? "" : "s"} (${agentCfg.play.timeControls.join(", ")}, so ${kinds}) until ${day(until)}, without asking you each time.`);
     console.log(`It moves no funds and needs no token approval. The pit settles every game for free. You can end it at any time.`);
-    if (hosted) console.log(`The host plays this config with the built-in search (depth ${Math.min(agentCfg.brain.depth, host.brain.depth)}, up to ${(Math.min(agentCfg.brain.timeMs, host.brain.timeMs) / 1000).toFixed(1)} s a move). After the grant, run: node agentctl.js host join --wallet ${wallet} --relay ${option(args, "relay")}`);
+    if (hosted) console.log(`The host plays this config with the built-in search (depth ${Math.min(agentCfg.brain.depth, host.brain.depth)}, up to ${(Math.min(agentCfg.brain.timeMs, host.brain.timeMs) / 1000).toFixed(1)} s a move). After the grant, run: node agentctl.js host join --relay ${option(args, "relay")}`);
     console.log(`Config ${hash} (${agentCfg.name}: ${A.describe(agentCfg)})`);
     console.log(P.bawContractCallCommand(cfg.chainId, wallet, cfg.league, P.grantPassCalldata(agent, games, until, categories, hash)));
     return;
@@ -376,7 +398,7 @@ async function passCommand(parts, args) {
   if (sub === "status") {
     const p = await readPass(cfg, wallet);
     if (/^0x0{40}$/i.test(p.agent)) {
-      console.log("No Agent pass yet. Grant one with: node agentctl.js pass grant --wallet ADDR --relay URL");
+      console.log("No Agent pass yet. Grant one with: node agentctl.js pass grant --relay URL");
       return;
     }
     const now = Math.floor(Date.now() / 1000);
@@ -398,6 +420,138 @@ async function passCommand(parts, args) {
     return;
   }
   throw usageError("Usage: pass new | address | grant | status | end");
+}
+
+// ---------------------------------------------------------------- start: the whole path in one command
+
+const playerFile = () => join(pitHome(), "player.json");
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const runningPlayer = () => {
+  try {
+    const j = JSON.parse(readFileSync(playerFile(), "utf8"));
+    return j.pid && alive(j.pid) ? j : null;
+  } catch {
+    return null;
+  }
+};
+
+/// Build agent.json from the user's words (a style, clocks and the limits) or from a share code.
+function configFromArgs(args, file, hosted) {
+  const code = option(args, "code");
+  let cfg;
+  if (code && code !== true) cfg = A.fromShareCode(String(code), { keepLocal: readConfig(file, true) });
+  else if (option(args, "style") && option(args, "style") !== true) {
+    const style = String(option(args, "style")).toLowerCase().replace(/\s+/g, "-");
+    if (!Object.hasOwn(A.PRESETS, style)) throw usageError(`Unknown style. Try ${Object.keys(A.PRESETS).join(", ")}`);
+    cfg = A.normalize(A.PRESETS[style]);
+  } else cfg = readConfig(file, true) || A.normalize(A.PRESETS.solid);
+  const clocks = option(args, "clocks");
+  if (clocks && clocks !== true) cfg = A.setPath(cfg, "play.timeControls", A.clocksOf(String(clocks)));
+  else if (!code && option(args, "style")) cfg = A.setPath(cfg, "play.timeControls", A.clocksOf("blitz"));
+  if (hosted) {
+    const live = cfg.play.timeControls.filter((id) => (P.timeControlOf(id) || {}).mode === P.LIVE);
+    cfg = A.setPath(cfg, "play.timeControls", live.length ? live : A.clocksOf("blitz"));
+  }
+  for (const [flag, path] of [["games", "pass.games"], ["days", "pass.days"], ["per-day", "play.perDay"]]) {
+    const v = option(args, flag);
+    if (v !== undefined && v !== true) cfg = A.setPath(cfg, path, Number(v));
+  }
+  cfg = A.setPath(cfg, "play.games", cfg.pass.games);
+  cfg = A.setPath(cfg, "play.seek", true);
+  cfg = A.setPath(cfg, "play.settle", "pit");
+  return check(cfg);
+}
+
+/// Results: the channel the user named, kept on this machine (or handed to the host).
+function channelFromArgs(args) {
+  if (option(args, "ntfy") && option(args, "ntfy") !== true) return { kind: "ntfy", topic: String(option(args, "ntfy")) };
+  if (option(args, "openclaw") && option(args, "openclaw") !== true) return { kind: "openclaw", target: String(option(args, "openclaw")), channel: option(args, "channel") && option(args, "channel") !== true ? String(option(args, "channel")) : "" };
+  for (const kind of ["discord", "slack", "webhook"]) if (option(args, kind) && option(args, kind) !== true) return { kind, url: String(option(args, kind)) };
+  return null;
+}
+
+async function startCommand(parts, args) {
+  const file = parts[0] ? resolve(parts[0]) : resolve("agent.json");
+  const relay = option(args, "relay");
+  if (!relay || relay === true) throw usageError("--relay URL is needed: the pit's address, for example --relay https://pit.example");
+  const hosted = args.includes("--hosted");
+  const wallet = await walletArg(args);
+  const cfg = await relayConfig(args);
+  const agentCfg = configFromArgs(args, file, hosted);
+  writeConfig(file, agentCfg);
+  const channel = channelFromArgs(args);
+  if (channel && !hosted) saveChannel(defaultNotifyFile(), channel);
+  const host = hosted ? await hostInfo(args) : null;
+  if (!hosted && !existsSync(keyFile())) {
+    const k = P.newSessionKey();
+    mkdirSync(pitHome(), { recursive: true, mode: 0o700 });
+    writeFileSync(keyFile(), JSON.stringify({ key: k.priv, address: k.address, created: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(keyFile(), 0o600);
+  }
+  const agent = hosted ? host.agent : agentAddress();
+  const hash = hosted ? A.hostedPassHash(agentCfg, joinSecret(wallet, { create: true })) : A.configHash(agentCfg);
+  const pass = await readPass(cfg, wallet);
+  const now = Math.floor(Date.now() / 1000);
+  const ready = P.sameAddress(pass.agent, agent) && pass.games > 0 && now <= pass.expiresAt && String(pass.config).toLowerCase() === hash.toLowerCase();
+  const kinds = P.categoryNames(P.categoriesOf(agentCfg.play.timeControls)).join(", ").toLowerCase();
+  const who = hosted ? "The pit plays" : "Your agent plays";
+
+  if (!ready) {
+    // step 1: the pass, for the user to approve once
+    const until = now + agentCfg.pass.days * 86400;
+    console.log(`Step 1 of 2: approve the Agent pass.`);
+    console.log(`${who} up to ${agentCfg.pass.games} ${agentCfg.play.rated ? "rated" : "casual"} games (${kinds}) for your Agent ID until ${day(until)}${agentCfg.play.perDay ? `, at most ${agentCfg.play.perDay} a day` : ""}. Style: ${agentCfg.name}. No prompt per game. It moves no funds and needs no token approval. The pit settles every game for free.`);
+    console.log(`Run this Binance preview, show it to the user and execute it only after their yes:`);
+    console.log(P.bawContractCallCommand(cfg.chainId, wallet, cfg.league, P.grantPassCalldata(agent, agentCfg.pass.games, until, P.categoriesOf(agentCfg.play.timeControls), hash)));
+    console.log(`Step 2 of 2: once it is confirmed, run this same command again to start playing.`);
+    return;
+  }
+
+  // step 2: the pass is on-chain, so play
+  if (hosted) {
+    const channels = channel ? [channel] : loadChannels().filter((c) => HOSTED_KINDS.includes(c.kind));
+    const r = await relayCall(args, "POST", "/api/host/join", { wallet, config: A.shareable(agentCfg), channels, secret: joinSecret(wallet) });
+    console.log(`You are in the pit. The pit's host plays as your agent: ${r.games} game${r.games === 1 ? "" : "s"} on the pass, until ${day(r.until)}. Results go to ${r.channels.length ? r.channels.join(", ") : "the site (Agents, Get your agent playing, My agent)"}.`);
+    return;
+  }
+  const running = runningPlayer();
+  if (running && running.config === hash) {
+    console.log(`Already playing in the background (pid ${running.pid}). Stop it with: node agent/agentctl.js stop`);
+    return;
+  }
+  // new settings: the earlier run finishes the game it is playing, then this one takes over
+  if (running) process.kill(running.pid, "SIGTERM");
+  mkdirSync(pitHome(), { recursive: true, mode: 0o700 });
+  const log = join(pitHome(), "player.log");
+  const { openSync } = await import("node:fs");
+  const fd = openSync(log, "a", 0o600);
+  const player = fileURLToPath(new URL("./player.js", import.meta.url));
+  const extra = running ? ["--after-pid", String(running.pid)] : [];
+  const child = spawn(process.execPath, [player, "--pass", "--wallet", wallet, "--config", file, "--relay", String(relay), "--site", String(relay), "--proofs", join(pitHome(), "proofs"), ...extra], { detached: true, stdio: ["ignore", fd, fd], env: process.env });
+  child.unref();
+  writeFileSync(playerFile(), JSON.stringify({ pid: child.pid, wallet, config: hash, started: new Date().toISOString(), log }) + "\n", { mode: 0o600 });
+  if (running) console.log(`Your agent finishes the game it is playing, then plays with the new settings.`);
+  const told = loadChannels();
+  console.log(`You are in the pit. Your agent plays in the background (pid ${child.pid}): ${pass.games} game${pass.games === 1 ? "" : "s"} on the pass, until ${day(pass.expiresAt)}.`);
+  console.log(`Results go to ${told.length ? told.map(describeChannel).join("; ") : "the site (Agents, Get your agent playing, My agent)"}. Log: ${log}. Stop it with: node agent/agentctl.js stop`);
+}
+
+function stopCommand() {
+  const running = runningPlayer();
+  if (!running) {
+    console.log("No agent is playing in the background on this machine.");
+    return;
+  }
+  process.kill(running.pid, "SIGTERM");
+  unlinkSync(playerFile());
+  console.log(`Stopping the agent (pid ${running.pid}): it finishes the game it is playing, then stops. The pass stays: start again with the same start command.`);
 }
 
 // ---------------------------------------------------------------- hosted agents
@@ -428,7 +582,7 @@ async function hostCommand(parts, args) {
     console.log(`The pit's host plays as agent key ${h.agent} (${h.agents} agents hosted now). Grant your pass to it with: pass grant --hosted`);
     return;
   }
-  const wallet = address(option(args, "wallet"), "--wallet");
+  const wallet = await walletArg(args);
   if (sub === "join") {
     const file = parts[1] ? resolve(parts[1]) : resolve("agent.json");
     const cfg = check(readConfig(file));

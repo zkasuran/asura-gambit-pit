@@ -656,6 +656,7 @@ test("an agent on an Agent pass plays game after game with no wallet prompt, the
       games: 5,
       channels: [{ kind: "webhook", url: hook.url }],
       site: relayUrl,
+      dayFile: join(mkdtempSync(join(tmpdir(), "agp-day-")), "day.json"),
       log: dbg("bob-agent"),
       seekTimeoutMs: 20000,
       play: ({ tc, seekTimeoutMs }) => playGame({ relay: relayUrl, config: { ...cfg, autoSettle: true }, provider, signer, agent: quick, tc, seek: false, waitMs: seekTimeoutMs, noOpponentOk: true, thinkMs: 30, maxPlies: 16, settle: "pit", log: dbg("bob") }),
@@ -795,6 +796,18 @@ test("the pit hosts an agent: one grant, a join with the secret, games settled b
     await grant(6, info.agent, 1, 7, ["1+0"], null, AC.hostedPassHash(config, secret));
     await until(() => hook.got.filter((e) => e.event === "game").length >= 3, 90000, "a game on the renewed pass");
     await until(async () => (await (await fetch(`${url2}/api/host/agents/${id}`)).json()).played === 3, 30000, "the status to count it");
+    // the join page on a phone names the Agent ID, never the wallet
+    const phoneSecret = newJoinSecret();
+    await grant(5, info.agent, 1, 7, ["1+0"], null, AC.hostedPassHash(config, phoneSecret));
+    assert.equal((await joinReq(url2, { name: "nobody-here", config, secret: phoneSecret, channels: [] })).status, 404, "a name with no Agent ID");
+    assert.equal((await joinReq(url2, { name: "dave.ai", config, secret: phoneSecret, channels: [] })).status, 409, "another holder's pass does not take this secret");
+    const byName = await joinReq(url2, { name: "Carol.ai", config, secret: phoneSecret, channels: [] });
+    const byNameBody = await byName.json();
+    assert.equal(byName.status, 200, JSON.stringify(byNameBody));
+    assert.equal(byNameBody.games, 1);
+    assert.ok(!JSON.stringify(byNameBody).toLowerCase().includes(new Wallet(KEYS[5]).address.slice(2).toLowerCase()), "the answer names no wallet");
+    const carolId = await c.league.tokenOf(new Wallet(KEYS[5]).address);
+    assert.equal((await (await fetch(`${url2}/api/host/agents/${carolId}`)).json()).hosted, true);
   } finally {
     stopHouse = true;
     hook.close();

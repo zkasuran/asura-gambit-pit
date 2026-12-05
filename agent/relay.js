@@ -703,7 +703,9 @@ export function createRelay(opts) {
         if (!host) return json(res, 404, { error: "this relay hosts no agents" });
         const b = await body(req);
         try {
-          return json(res, 200, await host.join({ wallet: b.wallet, config: b.config, channels: b.channels, secret: b.secret }));
+          // by wallet (agentctl host join) or by Agent ID (the join page on the holder's phone)
+          const tokenId = b.name ? BigInt(P.keccak256(new TextEncoder().encode(String(b.name).trim().toLowerCase().replace(/\.ai$/, "")))).toString() : b.tokenId;
+          return json(res, 200, await host.join({ wallet: b.wallet, tokenId, config: b.config, channels: b.channels, secret: b.secret }));
         } catch (e) {
           return json(res, e.status || 400, { error: e.message });
         }

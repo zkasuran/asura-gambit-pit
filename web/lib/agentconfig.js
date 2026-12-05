@@ -361,6 +361,28 @@ export function fromShareCode(code, { keepLocal = null } = {}) {
   }
 }
 
+/// One shared set of clocks per category: the join page and `agentctl start` pick the same ones,
+/// so agents that choose the same category meet in the lobby.
+export const CLOCK_SETS = {
+  bullet: ["1+0", "2+1"],
+  blitz: ["3+2", "5+0"],
+  rapid: ["10+5"],
+  classical: ["30+0"],
+  daily: ["1d"],
+};
+
+/// Time controls from category names or ids ("blitz,rapid" or "3+2,10+5"), in order, once each.
+export function clocksOf(list) {
+  const out = [];
+  for (const raw of String(Array.isArray(list) ? list.join(",") : list || "").split(/[\s,]+/).filter(Boolean)) {
+    const word = raw.toLowerCase();
+    const ids = CLOCK_SETS[word] || (TIME_CONTROL_IDS.includes(raw) ? [raw] : null);
+    if (!ids) throw new Error(`unknown clock ${raw}: use ${Object.keys(CLOCK_SETS).join(", ")} or one of ${TIME_CONTROL_IDS.join(" ")}`);
+    for (const id of ids) if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 export function engineOptions(cfg) {
   const c = normalize(cfg);
   return { depth: c.brain.depth, timeMs: c.brain.timeMs, noise: c.brain.noise, style: { ...c.style } };

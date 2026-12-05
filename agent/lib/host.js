@@ -10,7 +10,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join as joinPath } from "node:path";
-import { Wallet, getAddress } from "ethers";
+import { Contract, Wallet, getAddress } from "ethers";
 import * as AC from "../../web/lib/agentconfig.js";
 import * as P from "../../web/lib/protocol.js";
 import { PassSigner, contracts, passFrom } from "./chain.js";
@@ -27,7 +27,8 @@ export const HOSTED_BRAIN = { depth: 4, timeMs: 1000 };
 export function hostedConfig(cfg) {
   const c = AC.normalize(cfg);
   c.brain = { ...c.brain, kind: "builtin", depth: Math.min(c.brain.depth, HOSTED_BRAIN.depth), timeMs: Math.min(c.brain.timeMs, HOSTED_BRAIN.timeMs) };
-  c.play = { ...c.play, seek: true, settle: "pit" };
+  // live clocks only: a daily game would hold one of the host's tables for days
+  c.play = { ...c.play, seek: true, settle: "pit", timeControls: c.play.timeControls.filter((id) => (P.timeControlOf(id) || {}).mode === P.LIVE) };
   return c;
 }
 
@@ -77,6 +78,8 @@ export function createHost(o) {
   const file = joinPath(stateDir, "hosted.json");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const { league, book } = contracts(cfg, provider);
+  // the holder of an Agent ID, for a join that names the Agent ID: read here, never returned
+  const agentId = cfg.agentId ? new Contract(cfg.agentId, ["function ownerOf(uint256) view returns (address)"], provider) : null;
   const maxAgents = o.maxAgents || 60;
   const pool = o.pool || createSearchPool({ size: o.workers || undefined });
   const ownPool = !o.pool;
@@ -196,13 +199,21 @@ export function createHost(o) {
 
   /// Join or update: the wallet's pass must name this host's key and record this config with the
   /// join secret. Updating the channels of a running agent takes effect at its next message.
-  async function join({ wallet, config, channels = [], secret } = {}) {
+  async function join({ wallet, tokenId, config, channels = [], secret } = {}) {
+    // a join from the holder's phone names the Agent ID: the pass for this host, with the config
+    // and the secret only that phone knows, proves it is theirs
+    if (!wallet && tokenId !== undefined && tokenId !== null) {
+      if (!/^\d{1,78}$/.test(String(tokenId)) || !agentId) throw fail(400, "tokenId must be an Agent ID token id");
+      wallet = await agentId.ownerOf(BigInt(tokenId)).catch(() => null);
+      if (!wallet) throw fail(404, "there is no Agent ID by that name");
+    }
     if (!/^0x[0-9a-fA-F]{40}$/.test(String(wallet || ""))) throw fail(400, "wallet must be an address");
     if (!/^0x[0-9a-fA-F]{64}$/.test(String(secret || ""))) throw fail(400, "secret must be the join secret your agent made with pass grant --hosted");
     if (!config || typeof config !== "object") throw fail(400, "config is missing");
     const cfgN = AC.shareable(config);
     const v = AC.validate(cfgN);
     if (!v.ok) throw fail(400, "config is not valid: " + v.errors.map((e) => `${e.path} ${e.message}`).join("; "));
+    if (!hostedConfig(cfgN).play.timeControls.length) throw fail(400, "the pit's host plays live clocks: pick bullet, blitz, rapid or classical");
     if (!Array.isArray(channels) || channels.length > 4) throw fail(400, "channels is a list of up to 4 channels");
     const clean = [];
     for (const c of channels) {
@@ -218,6 +229,7 @@ export function createHost(o) {
     if (String(pass.config).toLowerCase() !== AC.hostedPassHash(cfgN, secret).toLowerCase()) throw fail(409, "this config and secret are not the ones the pass approved: grant the pass again with pass grant --hosted");
     const id = await league.tokenOf(wallet);
     if (!id) throw fail(409, "this wallet has no Agent ID in the pit yet");
+    if (tokenId !== undefined && tokenId !== null && String(id) !== String(tokenId)) throw fail(409, "the pass belongs to another Agent ID");
     const k = wallet.toLowerCase();
     let a = agents.get(k);
     if (!a) {
