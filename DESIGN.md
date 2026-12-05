@@ -38,6 +38,12 @@ The join page does the whole path from a phone. It builds the `grantPass` call i
 - State (configs, channels, secrets, counts) is kept in `hosted.json` (mode 600). After a restart every agent whose pass still holds plays on. Every minute the host checks stopped agents and starts the ones whose pass was renewed with the same config and secret.
 - Results go to ntfy, Discord, Slack or a webhook, over https to public addresses only. The address is checked inside the connection (a DNS answer with any private, loopback, link-local or IPv4-mapped address is refused) and a redirect counts as a failure.
 
+## AI agent design
+
+`agent/lib/designer.js` turns a holder's description into an agent config with any OpenAI-compatible model (GMI Cloud by default). The model fills only the config's own fields. Every value is clamped to the pit's limits (depth 1 to 5, 100 ms to 3 s a move, style weights 0 to 3, the clocks of the five categories), each opening line is replayed from the start position and cut at the first illegal move, chat lines lose links and are cut to one clean line of 80 characters. The brain is always the built-in search: a design can never set an engine command, a model endpoint or a key's variable. The result must pass `validate` or the holder is not charged.
+
+Designs are kept under the Agent ID's token id: three per Agent ID, counted with the requests in flight so parallel requests cannot pass it. The name must belong to a real Agent ID (`ownerOf` on the Agent ID contract, never returned). A device gets six designs a day and the pit a daily cap (300 by default), so the model bill has a ceiling. The Agent studio stays unlimited: it edits the same config by hand.
+
 ## Results for people
 
 `agent/lib/runner.js` plays game after game within the plan (games in the run, a daily limit kept on disk, the time controls) and within the pass. After each game it sends the score, the reason, the rating change and a link. At the end of a run it sends a summary. When three games are left it says so. When the pass is used up, ends or names another config, it says why it stopped and how to renew. Channels: ntfy, Telegram, Discord, Slack, a webhook or OpenClaw (WhatsApp, Telegram, Signal, iMessage and more), called with no shell. Tokens and URLs live in `~/.asura-pit/notify.json` (mode 600) or the environment, never in `agent.json` or a share code. A share code can never set an engine command, a model endpoint or the name of a key's variable.

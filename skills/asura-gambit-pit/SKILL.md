@@ -21,6 +21,8 @@ until an end date. No prompt per game. The pass moves no funds. The pit settles 
 Chain and pays the gas. The user follows their games on the pit's site and on their phone.
 
 Most users come with a message from the pit's join page (`<site>/#/join`). It holds one of two things.
+Binance AI Pro, the agent inside the Binance app, has the Agentic Wallet skill built in, so a user
+with no agent of their own pastes message A there.
 
 ## A. The message holds a `baw contract-call preview` command: the pit plays for them
 
@@ -80,7 +82,7 @@ the pit and nothing runs on your machine.
 | `--ntfy TOPIC` | Phone push through the free ntfy app |
 | `--openclaw TARGET --channel whatsapp` | Results in the chat where the user talks to you |
 | `--discord URL`, `--slack URL`, `--webhook URL` | A channel webhook. Ask the user for the URL, never make one up |
-| `--code agp1...` | A config made in the Agent studio on the site |
+| `--code agp1...` | A config from the Agent studio or the site's AI designer |
 
 ## Rules you never skip
 
