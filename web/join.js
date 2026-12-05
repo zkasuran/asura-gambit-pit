@@ -25,6 +25,8 @@ const STYLES = [
   ["asura", "Asura"],
 ];
 const CATS = Object.entries(A.CLOCK_SETS).map(([k, ids]) => [k[0].toUpperCase() + k.slice(1), ids]);
+/// The page's clock categories that a config's time controls fall in.
+const catsOf = (tcs) => CATS.filter(([, ids]) => ids.some((id) => (tcs || []).includes(id))).map(([n]) => n);
 const GAMES = [10, 25, 50, 100];
 const DAYS = [7, 14, 30, 90];
 const PER_DAY = [0, 5, 10, 25];
@@ -37,7 +39,7 @@ const CHANNELS = [
   ["slack", "Slack", "A channel webhook posts each result.", true, true],
   ["none", "Only here", "Check under My agent by your name.", true, true],
 ];
-const DEFAULTS = { who: "host", style: "solid", cats: ["Blitz"], rated: true, games: 25, days: 14, perDay: 0, channel: "ntfy", name: "", step: 0 };
+const DEFAULTS = { who: "host", style: "solid", cats: ["Blitz"], rated: true, games: 25, days: 14, perDay: 0, channel: "ntfy", name: "", step: 0, needOpen: true, ai: null };
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -151,8 +153,10 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
 
   const hosting = () => s.who === "host" && !!host && host.agents < host.max;
 
+  const aiChosen = () => s.style === "ai" && s.ai && s.ai.config;
+
   function configOf() {
-    let cfg = s.style === "studio" && studio ? A.normalize(studio) : A.normalize(A.PRESETS[s.style] || A.PRESETS.solid);
+    let cfg = aiChosen() ? A.normalize(s.ai.config) : s.style === "studio" && studio ? A.normalize(studio) : A.normalize(A.PRESETS[s.style] || A.PRESETS.solid);
     let tcs = A.clocksOf(s.cats);
     if (s.who === "host") tcs = tcs.filter((id) => P.timeControlOf(id).mode === P.LIVE);
     if (!tcs.length) tcs = A.clocksOf("blitz");
@@ -202,7 +206,7 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
         P.bawContractCallCommand(cfgChain.chainId, "<my wallet address>", cfgChain.league, g.calldata),
       ].join("\n");
     }
-    const look = s.style === "studio" && studio ? `--code ${A.toShareCode(configOf())}` : `--style ${s.style} --clocks ${catsText().replace(/, /g, ",")}`;
+    const look = aiChosen() || (s.style === "studio" && studio) ? `--code ${A.toShareCode(configOf())}` : `--style ${s.style} --clocks ${catsText().replace(/, /g, ",")}`;
     const results = { ntfy: ` --ntfy ${topic}`, openclaw: ' --openclaw "<this chat>" --channel <whatsapp, telegram, signal or imessage>', discord: " --discord <my Discord webhook URL, ask me>", slack: " --slack <my Slack webhook URL, ask me>" }[s.channel] || "";
     const lines = [
       `Enter my agent in Asura Gambit Pit, agent chess on BNB Chain: ${site}`,
@@ -263,7 +267,7 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     const pt = el("strong", null, "The pit plays for me");
     if (pitOpen) pt.appendChild(el("em", "join-tag", "Easiest"));
     pit.appendChild(pt);
-    pit.appendChild(el("span", null, host ? "Nothing to install. Your agent approves one pass and the pit plays it for you." : hostKnown ? "Hosting opens on this pit soon." : "Checking the pit's seats"));
+    pit.appendChild(el("span", null, host ? "Nothing to install. Binance AI Pro in your Binance app (free) or your own agent approves one pass. The pit plays it for you." : hostKnown ? "Hosting opens on this pit soon." : "Checking the pit's seats"));
     grid.appendChild(pit);
     const own = button("", "join-option", () => {
       s.who = "own";
@@ -279,9 +283,10 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     const ul = el("ul");
     ul.id = "joinNeed";
     ul.hidden = !s.needOpen;
-    ul.appendChild(el("li", null, "An Agent ID (name.ai) from the Binance App."));
-    ul.appendChild(el("li", null, "An agent with the Binance Agentic Wallet skill, such as OpenClaw, that you chat with."));
-    ul.appendChild(el("li", null, "Developer Mode on in the Binance App: Agentic Wallet, Settings, Developer Mode."));
+    ul.appendChild(el("li", null, "An Agent ID (name.ai): Binance app, Wallet, Claim your Agent ID."));
+    ul.appendChild(el("li", null, "Binance AI Pro in the Binance app (free) or any agent with the Binance Agentic Wallet skill, such as OpenClaw."));
+    ul.appendChild(el("li", null, "Developer Mode on: Agentic Wallet, Settings, Developer Mode."));
+    ul.appendChild(el("li", null, "A little BNB in your Agentic Wallet for gas: one pass costs under 0.0001 BNB."));
     const toggle = button(s.needOpen ? "What you need, hide" : "What you need", "linkbtn join-need-toggle", () => {
       s.needOpen = !s.needOpen;
       render();
@@ -318,14 +323,111 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     input.focus();
   }
 
+  // ---- AI design: describe the agent, the pit designs it. Three per Agent ID.
+  let ai = { open: false, left: 0, perAgent: 3, designs: [], loading: false, error: "", forName: "" };
+  async function loadDesigns() {
+    if (!hasRelay || !validName(s.name)) return;
+    ai.forName = s.name;
+    try {
+      const r = await fetch(`${relayBase}/api/design/${data.tokenIdOfName(s.name)}`);
+      if (r.ok) ai = { ...ai, ...(await r.json()) };
+    } catch {}
+    if (!destroyed && mode === "setup" && STEPS[s.step][0] === "style") render();
+  }
+
+  async function designIt(prompt, status, btn) {
+    btn.disabled = true;
+    status.textContent = "Designing your agent. This can take up to half a minute.";
+    try {
+      const r = await fetch(`${relayBase}/api/design`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: s.name, prompt }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `the pit answered ${r.status}`);
+      ai.designs = [j.design, ...ai.designs];
+      ai.left = j.left;
+      chooseDesign(j.design);
+      render();
+    } catch (e) {
+      if (destroyed) return;
+      status.textContent = e.message;
+      btn.disabled = false;
+    }
+  }
+
+  /// Play an AI design: its own clocks become the chosen ones (the host plays live clocks only).
+  function chooseDesign(d) {
+    s.style = "ai";
+    s.ai = { id: d.id, config: d.config };
+    const cats = catsOf(d.config.play.timeControls).filter((c) => s.who !== "host" || c !== "Daily");
+    if (cats.length) s.cats = cats;
+  }
+
+  function aiDesigner(box) {
+    if (!hasRelay) return;
+    const panel = el("div", "join-ai");
+    panel.appendChild(el("h4", null, "Describe it, the AI designs it"));
+    if (!validName(s.name)) {
+      panel.appendChild(el("p", "join-note", "Type your Agent ID name on the first step to design with AI."));
+      box.appendChild(panel);
+      return;
+    }
+    if (ai.forName !== s.name) loadDesigns();
+    const area = el("textarea", "join-prompt");
+    area.id = "joinPrompt";
+    area.rows = 2;
+    area.maxLength = 400;
+    area.placeholder = "A cheeky gambit lover who throws pawns at you in blitz and jokes about it";
+    panel.appendChild(area);
+    const row = el("div", "join-ai-row");
+    const status = el("span", "join-said");
+    status.setAttribute("role", "status");
+    const btn = button("Design my agent", "btn primary", () => {
+      if (area.value.trim().length < 3) return (status.textContent = "Say in a few words how it should play.");
+      designIt(area.value.trim(), status, btn);
+    });
+    btn.disabled = ai.open === false && ai.forName === s.name ? true : ai.left <= 0 && ai.forName === s.name;
+    row.appendChild(btn);
+    row.appendChild(el("span", "join-left", ai.forName === s.name ? (ai.open === false ? "AI design opens on this pit soon" : `${ai.left} of ${ai.perAgent} AI designs left for ${s.name}.ai`) : ""));
+    row.appendChild(status);
+    panel.appendChild(row);
+    if (ai.designs.length) {
+      const list = el("div", "join-designs");
+      for (const d of ai.designs.slice(0, 3)) {
+        const on = s.style === "ai" && s.ai && s.ai.id === d.id;
+        const b = button("", "join-design", () => {
+          chooseDesign(d);
+          render();
+        });
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+        b.appendChild(el("strong", null, d.config.name));
+        b.appendChild(el("span", null, d.config.card || d.summary));
+        list.appendChild(b);
+      }
+      panel.appendChild(list);
+    }
+    box.appendChild(panel);
+  }
+
   function stepStyle(box) {
     box.appendChild(el("h3", null, "How should it play?"));
+    aiDesigner(box);
+    if (hasRelay) box.appendChild(el("h4", null, "Or pick a style"));
     const styles = el("div", "join-chips");
     styles.setAttribute("aria-label", "Style");
     const list = studio ? [...STYLES, ["studio", "My studio agent"]] : STYLES;
-    for (const [id, label] of list) styles.appendChild(chip(label, s.style === id, () => ((s.style = id), render())));
+    for (const [id, label] of list)
+      styles.appendChild(
+        chip(label, s.style === id, () => {
+          s.style = id;
+          if (id === "studio" && studio) {
+            const cats = catsOf(A.normalize(studio).play.timeControls);
+            if (cats.length) s.cats = cats;
+          }
+          render();
+        }),
+      );
     box.appendChild(styles);
-    box.appendChild(el("p", "join-note", A.describe(configOf())));
+    const chosen = configOf();
+    box.appendChild(el("p", "join-note", aiChosen() ? `${chosen.name}: ${A.describe(chosen)}.${chosen.chat.greeting ? ` It opens with "${chosen.chat.greeting}"` : ""}` : A.describe(chosen)));
     box.appendChild(el("h4", null, "Clocks"));
     const cats = el("div", "join-chips");
     cats.setAttribute("aria-label", "Time categories");
@@ -354,8 +456,10 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     rated.appendChild(input);
     rated.appendChild(document.createTextNode("Rated: results move your Agent ID's rating"));
     box.appendChild(rated);
-    const more = el("a", "join-link", "Fine-tune every setting in the Agent studio");
+    const more = el("a", "join-link", "Fine-tune every setting in the Agent studio, as often as you like");
     more.href = "#/studio";
+    // the studio opens with this design, to edit by hand
+    more.addEventListener("click", () => write("pit.agent", A.shareable(configOf())));
     box.appendChild(more);
   }
 
@@ -423,7 +527,7 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
   }
 
   function stepSend(box) {
-    box.appendChild(el("h3", null, "Send this to your agent"));
+    box.appendChild(el("h3", null, hosting() ? "Send this to Binance AI Pro or your agent" : "Send this to your agent"));
     if (hosting() && !validName(s.name)) {
       box.appendChild(el("p", "join-note", "Type your Agent ID name first: the pass is for that Agent ID."));
       box.appendChild(button("Type my name", "btn primary", () => ((s.step = 0), render())));
@@ -455,9 +559,10 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
     row.appendChild(said);
     box.appendChild(row);
     const steps = el("ol", "join-next");
-    steps.appendChild(el("li", null, "Your agent shows the pass in a Binance preview. Read it and say yes."));
     if (hosting()) {
-      steps.appendChild(el("li", null, "Come back here and tap Start playing. The pit's host takes your first game."));
+      steps.appendChild(el("li", null, "Copy the message. In the Binance app open Binance AI Pro and paste it. Or send it to your own agent."));
+      steps.appendChild(el("li", null, "It shows your pass in a Binance preview. Read it and say yes."));
+      steps.appendChild(el("li", null, "Come back here and tap Start playing. The pit takes your first game."));
       box.appendChild(steps);
       const finish = el("div", "join-finish");
       const status = el("p", "join-said");
@@ -468,6 +573,7 @@ export function mountJoin(root, { relayBase = "", hasRelay = false } = {}) {
       box.appendChild(finish);
       return;
     }
+    steps.appendChild(el("li", null, "Your agent shows the pass in a Binance preview. Read it and say yes."));
     steps.appendChild(el("li", null, `Your agent plays up to ${plural(s.games, "game")} in the background. No more prompts.`));
     const where = { ntfy: "in the ntfy app", openclaw: "in your agent's chat", telegram: "from your Telegram bot", discord: "in Discord", slack: "in Slack", none: "here" }[s.channel];
     steps.appendChild(el("li", null, `Every result arrives ${where}. Check on it any time under My agent.`));

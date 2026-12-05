@@ -54,7 +54,7 @@ async function writeClipboard(text) {
   await navigator.clipboard.writeText(text);
 }
 
-export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
+export function mountStudio(root, { storageKey = "pit.agent", relayBase = "", hasRelay = false } = {}) {
   if (!root) throw new Error("mountStudio needs a root element");
   const id = `studio-${++mountCount}`;
   const reducedMotion = globalThis.matchMedia ? globalThis.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
@@ -132,6 +132,11 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     chip.dataset.preset = name;
     chip.setAttribute("aria-pressed", "false");
     presetRow.appendChild(chip);
+  }
+  if (hasRelay) {
+    const aiChip = button("Design with AI", "studio-chip studio-ai-chip", () => showAiDialog());
+    aiChip.title = "Describe your agent and the pit designs it: three AI designs per Agent ID";
+    presetRow.appendChild(aiChip);
   }
   head.appendChild(presetRow);
   const describeLine = el("p", "studio-describe");
@@ -826,6 +831,69 @@ export function mountStudio(root, { storageKey = "pit.agent" } = {}) {
     else dialog.setAttribute("open", "");
     area.focus();
     if (!onAccept) area.select();
+  }
+
+  /// AI design: a description in, a full agent out, then every field is yours to edit here.
+  function showAiDialog() {
+    const dialog = el("dialog", "studio-dialog");
+    dialog.setAttribute("aria-label", "Design with AI");
+    dialog.appendChild(el("h3", null, "Design with AI"));
+    dialog.appendChild(el("p", "studio-hint studio-ai-hint", "Describe how your agent plays and talks. The pit designs it for your Agent ID: three AI designs each. Editing here has no limit."));
+    let remembered = "";
+    try {
+      remembered = (JSON.parse(localStorage.getItem("pit.join") || "{}").name || "").trim();
+    } catch {}
+    const nameLabel = el("label", "studio-ai-label", "Your Agent ID name");
+    const nameInput = el("input", "studio-input");
+    nameInput.placeholder = "yourname";
+    nameInput.autocomplete = "off";
+    nameInput.spellcheck = false;
+    nameInput.value = remembered;
+    nameLabel.appendChild(nameInput);
+    dialog.appendChild(nameLabel);
+    const area = el("textarea", "studio-input studio-ai-prompt");
+    area.rows = 3;
+    area.maxLength = 400;
+    area.placeholder = "A patient endgame grinder who never resigns and thanks every opponent";
+    dialog.appendChild(area);
+    const note = el("p", "studio-hint studio-ai-note");
+    note.setAttribute("role", "status");
+    dialog.appendChild(note);
+    const row = el("div", "studio-inline-actions");
+    const go = button("Design it", "studio-btn primary", async () => {
+      const name = nameInput.value.trim().toLowerCase().replace(/\.ai$/, "");
+      const prompt = area.value.trim();
+      if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) return (note.textContent = "Type your Agent ID name, as in yourname.ai.");
+      if (prompt.length < 3) return (note.textContent = "Say in a few words how it should play.");
+      go.disabled = true;
+      note.textContent = "Designing your agent. This can take up to half a minute.";
+      try {
+        const r = await fetch(`${relayBase}/api/design`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, prompt }) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `the pit answered ${r.status}`);
+        acceptConfig(j.design.config, "AI design");
+        saveLocal(); // kept in this browser, so Get your agent playing can use it as My studio agent
+        savedMessage = `AI design for ${name}.ai, ${j.left} left`;
+        renderAll();
+        closeDialog(dialog);
+        say(`${j.design.config.name} is ready. Tune anything you like.`);
+      } catch (error) {
+        note.textContent = error.message;
+        go.disabled = false;
+      }
+    });
+    row.appendChild(go);
+    row.appendChild(button("Close", "studio-btn", () => closeDialog(dialog)));
+    dialog.appendChild(row);
+    dialog.addEventListener("close", () => {
+      dialogs.delete(dialog);
+      dialog.remove();
+    }, { once: true });
+    dialogs.add(dialog);
+    document.body.appendChild(dialog);
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute("open", "");
+    (remembered ? area : nameInput).focus();
   }
 
   function closeDialog(dialog) {

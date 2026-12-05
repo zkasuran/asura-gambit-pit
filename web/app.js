@@ -112,7 +112,7 @@ function route() {
 window.addEventListener("hashchange", route);
 
 function loadStudio() {
-  mountStudio($("studioRoot"), { storageKey: "pit.agent" });
+  mountStudio($("studioRoot"), { storageKey: "pit.agent", relayBase, hasRelay });
 }
 
 async function netStatus() {

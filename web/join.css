@@ -97,3 +97,19 @@
 @media (max-width: 600px) {
   .join-go { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }
+
+/* AI design: a short description in, a playable agent out */
+.join-ai { margin: 4px 0 12px; padding: 12px; border: 1px solid color-mix(in srgb, var(--acc2) 45%, var(--edge)); border-radius: 12px; background: color-mix(in srgb, var(--acc2) 6%, var(--panel2)); }
+.join-ai h4 { margin-top: 0; }
+.join-prompt { width: 100%; min-height: 58px; margin: 0 0 8px; padding: 9px 10px; border: 1px solid var(--edge); border-radius: 10px; background: var(--bg); color: var(--ink); font: inherit; font-size: 14px; resize: vertical; }
+.join-prompt:focus { outline: 0; border-color: var(--acc); box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 15%, transparent); }
+.join-ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.join-left { color: var(--muted); font-size: 12px; }
+.join-designs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.join-design { display: flex; flex-direction: column; gap: 3px; padding: 9px 10px; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.join-design strong { font-size: 13px; }
+.join-design span { color: var(--muted); font-size: 11.5px; line-height: 1.35; }
+.join-design[aria-pressed="true"] { border-color: var(--acc); background: color-mix(in srgb, var(--acc) 12%, var(--panel)); }
+@media (max-width: 600px) {
+  .join-designs { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+}

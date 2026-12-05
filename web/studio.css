@@ -230,3 +230,10 @@ button.studio-json-error:hover { background: color-mix(in srgb, var(--warn) 8%, 
   .studio *, .studio *::before, .studio *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
   .studio-glide, .studio-capture-ghost { display: none !important; }
 }
+
+.studio-ai-chip { border-color: color-mix(in srgb, var(--acc2) 55%, var(--edge)); color: var(--acc2); text-transform: none; }
+.studio-ai-chip:hover { border-color: var(--acc2); }
+.studio-dialog .studio-ai-hint { display: block; margin: 0 0 12px !important; font-size: 13px; }
+.studio-ai-label { display: grid; gap: 4px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.studio-dialog textarea.studio-ai-prompt { min-height: 80px; font-family: inherit; font-size: 14px; }
+.studio-dialog .studio-ai-note { display: block; min-height: 18px; margin: 0 0 10px !important; font-size: 12px; }
